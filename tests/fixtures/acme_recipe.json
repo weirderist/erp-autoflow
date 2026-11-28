@@ -1,0 +1,36 @@
+{
+  "buyer": "ACME Apparel",
+  "labels": [
+    {"t": "ACME APPAREL CO", "x": 0.067, "y": 0.055, "page": "first", "identity": true},
+    {"t": "PURCHASE ORDER", "x": 0.672, "y": 0.055, "page": "first", "identity": true},
+    {"t": "PO No", "x": 0.067, "y": 0.115, "page": "first"},
+    {"t": "PO Date", "x": 0.538, "y": 0.115, "page": "first"},
+    {"t": "Ship Date", "x": 0.067, "y": 0.139, "page": "first"},
+    {"t": "Terms", "x": 0.538, "y": 0.139, "page": "first"},
+    {"t": "Ship To", "x": 0.067, "y": 0.162, "page": "first"},
+    {"t": "Style", "x": 0.067, "y": 0.222, "page": "first"},
+    {"t": "Description", "x": 0.16, "y": 0.222, "page": "first"},
+    {"t": "Colour", "x": 0.345, "y": 0.222, "page": "first"},
+    {"t": "Unit Price", "x": 0.807, "y": 0.222, "page": "first"},
+    {"t": "Amount", "x": 0.9, "y": 0.222, "page": "first"}
+  ],
+  "fields": {
+    "po_number": {"label": "PO No", "where": "right", "pattern": "([A-Z]{3}-\\d+)", "type": "text"},
+    "po_date": {"label": "PO Date", "where": "right", "type": "date", "date_formats": ["%d/%m/%Y"]},
+    "ship_date": {"label": "Ship Date", "where": "right", "type": "date", "date_formats": ["%d/%m/%Y"]},
+    "terms": {"label": "Terms", "where": "right"},
+    "ship_to": {"label": "Ship To", "where": "right"}
+  },
+  "table": {
+    "header_anchor": ["Style", "Colour"],
+    "columns": {"style": [0.05, 0.15], "description": [0.15, 0.34], "colour": [0.34, 0.47], "qty": [0.72, 0.80],
+                "unit_price": [0.80, 0.89], "line_total": [0.89, 1.0]},
+    "size_range": [0.47, 0.72],
+    "key_column": "style",
+    "row_start_pattern": "^[A-Z]{2}-\\d+$",
+    "stop_labels": ["Total"]
+  },
+  "totals": {
+    "total_qty": {"label": "Total", "where": "right", "page": "last", "pattern": "^\\s*(\\d[\\d,]*)", "type": "number"}
+  }
+}

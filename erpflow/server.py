@@ -1,0 +1,435 @@
+"""Local web server (127.0.0.1 only). The GUI in webui/ talks to these endpoints; nothing here is reachable from other PCs."""
+import json
+import re
+import threading
+import time
+from contextlib import asynccontextmanager
+
+from pathlib import Path
+from urllib.parse import urlparse
+
+from fastapi import Body, FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from . import claude_cli, envfile, mock_erp, paths, recipe, rules, settings, updater
+from .engine import Engine
+
+FILE_LIST = "id,batch_id,name,status,reason,format_id,cluster_id,source_type,match_score,pages,buyer,edited,first_seen,updated"
+
+
+def create_app(engine=None, start_threads=True):
+    eng = engine or Engine()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if start_threads:
+            eng.start_threads()
+        yield
+        eng.shutdown()
+
+    app = FastAPI(title="ERP Autoflow", lifespan=lifespan)
+    app.state.engine = eng
+    db = eng.db
+
+    @app.middleware("http")
+    async def local_only(request, call_next):
+        """Only this PC's own window may talk to the program. A web page from another site (or DNS rebinding) is refused:
+        the Host header must be this PC, and a POST with an Origin from another site is never accepted."""
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost", "testserver"):
+            return JSONResponse({"detail": "not allowed"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and request.method not in ("GET", "HEAD", "OPTIONS"):
+            oh = (urlparse(origin).hostname or "").lower()
+            if oh not in ("127.0.0.1", "localhost", "testserver"):
+                return JSONResponse({"detail": "not allowed"}, status_code=403)
+        return await call_next(request)
+
+    def need(row, what="item"):
+        if not row:
+            raise HTTPException(404, f"{what} not found")
+        return row
+
+    def js(s, default=None):
+        return json.loads(s) if s else default
+
+    # ---------------------------------------------------------------- status and run control
+    @app.get("/api/status")
+    def status():
+        eng.last_seen = time.time()          # the open window asks for the status every few seconds: this is its heartbeat
+        return eng.status()
+
+    @app.get("/api/desktop")
+    def desktop():
+        home = Path.home()
+        for cand in (home / "OneDrive" / "Desktop", home / "Desktop"):
+            if cand.is_dir():
+                return {"desktop": str(cand), "suggested_inbox": str(cand / "ERP Inbox")}
+        return {"desktop": "", "suggested_inbox": ""}
+
+    @app.get("/api/batches")
+    def batches():
+        return eng.batch_list()
+
+    @app.get("/api/batches/{bid}/export.csv")
+    def batch_export(bid: str):
+        need(db.one("SELECT id FROM batches WHERE id=?", (bid,)), "batch")
+        return Response(eng.batch_csv(bid), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="batch_{bid}.csv"'})
+
+    @app.get("/api/history.csv")
+    def history_export():
+        return Response(eng.batch_csv(None), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="all_batches.csv"'})
+
+    @app.get("/api/history")
+    def history():
+        return {"days": eng.history()}
+
+    @app.post("/api/queue/cancel-waiting")
+    def cancel_waiting():
+        return {"cancelled": eng.batches_cancel_waiting()}
+
+    @app.post("/api/queue/archive-finished")
+    def archive_finished():
+        return {"archived": eng.batches_archive_finished()}
+
+    @app.post("/api/batches/{bid}/archive")
+    def batch_archive(bid: str):
+        try:
+            return {"moved": eng.batch_archive(bid)}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/batches/{bid}/{action}")
+    def batch_action(bid: str, action: str):
+        """start (a waiting batch) | pause | resume | stop (emergency) | continue (after a stop) | cancel"""
+        try:
+            if action == "start":
+                eng.batch_start(bid)
+            elif action == "pause":
+                eng.batch_pause(bid)
+            elif action == "resume":
+                eng.batch_resume(bid)
+            elif action == "stop":
+                eng.batch_stop(bid)
+            elif action == "continue":
+                eng.batch_continue(bid)
+            elif action == "cancel":
+                eng.batch_cancel(bid)
+            else:
+                raise HTTPException(400, "unknown action")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"batch": eng.db.one("SELECT id, status FROM batches WHERE id=?", (bid,))}
+
+    @app.post("/api/open-folder/{which}")
+    def open_folder(which: str):
+        import os, subprocess, sys
+        target = {"inbox": paths.INBOX, "queue": paths.QUEUE, "archive": paths.ARCHIVE}.get(which)
+        if not target:
+            raise HTTPException(404, "unknown folder")
+        target.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(target))            # noqa: S606 - opens Explorer on a folder of ours
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return {"ok": True}
+
+    @app.post("/api/mode")
+    def mode(body: dict = Body(...)):
+        rehearsal = bool(body.get("rehearsal"))
+        if not rehearsal and not body.get("confirm"):
+            raise HTTPException(400, "going LIVE needs confirmation")
+        eng.set_rehearsal(rehearsal)
+        n = eng.requeue_rehearsed() if (not rehearsal and body.get("requeue")) else 0
+        return {"rehearsal": eng.rehearsal(), "requeued": n}
+
+    @app.post("/api/rescan")
+    def rescan():
+        return {"new": eng.scan_inbox(), "reanalysed": eng.reanalyze_waiting()}
+
+    # ---------------------------------------------------------------- updates
+    def _restart():
+        import os, subprocess, sys
+        vbs = paths.CODE_ROOT / "ERP Autoflow.vbs"
+        if os.name == "nt" and vbs.exists():
+            subprocess.Popen(f'cmd /c ping -n 5 127.0.0.1 >nul & wscript "{vbs}"', shell=True, creationflags=0x00000008)   # DETACHED_PROCESS
+        os._exit(0)
+    app.state.restart = _restart
+
+    def _busy():
+        if eng.run_state() == "running" or eng.current:
+            return "A batch is running: press Pause and wait until the current order is finished, then update."
+        return None
+
+    @app.get("/api/update")
+    def update_info():
+        return updater.current()
+
+    @app.post("/api/update/check")
+    def update_check():
+        try:
+            return updater.check()
+        except updater.UpdateError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/update/apply")
+    def update_apply(body: dict = Body(default={})):
+        try:
+            res = updater.apply(busy=_busy, db=db, converge=bool(body.get("converge")))
+        except updater.UpdateError as e:
+            return JSONResponse({"detail": str(e), "converge_needed": e.converge_needed}, status_code=400)
+        if res["updated"]:
+            threading.Timer(1.5, app.state.restart).start()
+            res["restarting"] = True
+        return res
+
+    # ---------------------------------------------------------------- settings
+    def _settings_view():
+        c = settings.load()
+        return {
+            "inbox_dir": c.get("inbox_dir", ""), "inbox_path": str(paths.INBOX),
+            "delay_s": c["entry"]["delay_s"], "batch_gap_seconds": c["batch_gap_seconds"], "review_first_n": c["review_first_n"],
+            "max_calls_per_hour": c["claude"]["max_calls_per_hour"], "claude_mode": c["claude"]["mode"],
+            "local_draft": c["local_draft"], "learn_rules": c["learn_rules"],
+            "headless": c["entry"]["headless"], "browser_channel": c["entry"]["browser_channel"],
+            "adapter": c["entry"]["adapter"], "erp": envfile.summary(),
+        }
+
+    @app.get("/api/settings")
+    def get_settings():
+        return _settings_view()
+
+    @app.post("/api/settings")
+    def post_settings(body: dict = Body(...)):
+        def num(key, lo, hi, cast=float):
+            try:
+                v = cast(body[key])
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{key} must be a number")
+            if not lo <= v <= hi:
+                raise HTTPException(400, f"{key} must be between {lo} and {hi}")
+            return v
+        ch = {}
+        if "inbox_dir" in body:
+            d = str(body["inbox_dir"] or "").strip().strip('"')
+            if d:
+                p = Path(d)
+                if not p.is_absolute():
+                    raise HTTPException(400, "The inbox folder must be a full path, e.g. C:\\Users\\Name\\Desktop\\ERP Inbox")
+                if p.resolve() in (paths.QUEUE.resolve(), paths.DATA.resolve()) or paths.QUEUE.resolve() in p.resolve().parents or paths.DATA.resolve() in p.resolve().parents:
+                    raise HTTPException(400, "The inbox cannot be inside the queue or data folder")
+                try:
+                    p.mkdir(parents=True, exist_ok=True)
+                except OSError as e:
+                    raise HTTPException(400, f"Cannot use that folder: {e}")
+            ch["inbox_dir"] = d
+        ent, cl = {}, {}
+        if "delay_s" in body:
+            ent["delay_s"] = num("delay_s", 0, 60)
+        if "headless" in body:
+            ent["headless"] = bool(body["headless"])
+        if "browser_channel" in body:
+            if body["browser_channel"] not in ("", "chrome", "msedge"):
+                raise HTTPException(400, "browser must be chrome, msedge or empty")
+            ent["browser_channel"] = body["browser_channel"]
+        if "batch_gap_seconds" in body:
+            ch["batch_gap_seconds"] = int(num("batch_gap_seconds", 5, 3600))
+        if "review_first_n" in body:
+            ch["review_first_n"] = int(num("review_first_n", 0, 50))
+        if "max_calls_per_hour" in body:
+            cl["max_calls_per_hour"] = int(num("max_calls_per_hour", 1, 100))
+        if "claude_mode" in body:
+            if body["claude_mode"] not in ("auto", "paste"):
+                raise HTTPException(400, "claude mode must be auto or paste")
+            cl["mode"] = body["claude_mode"]
+        for k in ("local_draft", "learn_rules"):
+            if k in body:
+                ch[k] = bool(body[k])
+        if ent:
+            ch["entry"] = ent
+        if cl:
+            ch["claude"] = cl
+        erp = body.get("erp") or {}
+        env = {}
+        if "url" in erp:
+            env["ERP_URL"] = str(erp["url"]).strip()
+        if "user" in erp:
+            env["ERP_USER"] = str(erp["user"]).strip()
+        if erp.get("password"):                      # blank = keep the saved password
+            env["ERP_PASSWORD"] = str(erp["password"])
+        try:
+            if env:
+                envfile.write(env)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if ch:
+            settings.save_local(ch)
+        settings.load()
+        if eng.run_state() != "running":
+            eng._drop_adapter()                      # the next batch signs in with the new login / browser
+        return _settings_view()
+
+    # ---------------------------------------------------------------- files
+    @app.get("/api/files")
+    def files(status: str = "", batch: str = "", limit: int = 500):
+        q, a, w = f"SELECT {FILE_LIST} FROM files", [], []
+        if status:
+            w.append("status IN (%s)" % ",".join("?" * len(status.split(","))))
+            a += status.split(",")
+        if batch:
+            w.append("batch_id=?")
+            a.append(batch)
+        if w:
+            q += " WHERE " + " AND ".join(w)
+        return db.all(q + " ORDER BY id DESC LIMIT ?", (*a, min(limit, 2000)))
+
+    @app.get("/api/files/{fid}")
+    def file_detail(fid: int):
+        f = dict(need(db.one("SELECT * FROM files WHERE id=?", (fid,)), "file"))
+        f["extracted"] = js(f.pop("extracted_json"))
+        f["problems"] = js(f.pop("problems_json"), [])
+        f["entries"] = db.all("SELECT id,mode,ok,erp_ref,message,screenshot,ts FROM entries WHERE file_id=? ORDER BY id DESC", (fid,))
+        f["events"] = db.all("SELECT ts,level,msg FROM events WHERE file_id=? ORDER BY id DESC LIMIT 30", (fid,))
+        return f
+
+    @app.get("/api/files/{fid}/pdf")
+    def file_pdf(fid: int):
+        f = need(db.one("SELECT path FROM files WHERE id=?", (fid,)), "file")
+        return FileResponse(f["path"], media_type="application/pdf")
+
+    @app.post("/api/files/{fid}/review")
+    def review(fid: int, body: dict = Body(...)):
+        try:
+            probs = eng.review_file(fid, body.get("action", "approve"), body.get("values"), bool(body.get("override")))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"problems": probs, "done": not probs}
+
+    @app.post("/api/files/{fid}/retry")
+    def retry(fid: int):
+        f = need(db.one("SELECT * FROM files WHERE id=?", (fid,)), "file")
+        if f["status"] not in ("failed", "error", "skipped"):
+            raise HTTPException(400, "only failed or skipped files can be re-read")
+        db.set_file(fid, "new", reason=None)
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- format requests
+    def proposal_view(p, full=False):
+        p = dict(p)
+        sample = db.one("SELECT id,name,source_type,pages FROM files WHERE id=?", (p["sample_file_id"],))
+        waiting = db.one("SELECT COUNT(*) n FROM files WHERE cluster_id=? AND status='needs_format'", (p["cluster_id"],))["n"]
+        out = {k: p[k] for k in ("id", "cluster_id", "kind", "base_format", "agents_needed", "status", "error", "retry_after", "attempts")}
+        out.update(sample=sample and dict(sample), waiting_files=waiting, problems=js(p["problems_json"], []))
+        if full:
+            rep = js(p["report_json"], {})
+            out.update(local=bool(rep.get("local")), report=rep, draft_a=js(p["draft_a"]), draft_b=js(p["draft_b"]), values_a=js(p["values_a"]), values_b=js(p["values_b"]),
+                       request_text=p["request_text"], has_a=bool(p["draft_a"]), has_b=bool(p["draft_b"]))
+        return out
+
+    @app.get("/api/proposals")
+    def proposals():
+        rows = db.all("SELECT * FROM proposals WHERE status IN ('waiting','running','needs_paste','awaiting_approval') ORDER BY id")
+        return [proposal_view(p) for p in rows]
+
+    @app.get("/api/proposals/{pid}")
+    def proposal(pid: int):
+        return proposal_view(need(db.one("SELECT * FROM proposals WHERE id=?", (pid,)), "request"), full=True)
+
+    @app.post("/api/proposals/{pid}/approve")
+    def approve(pid: int, body: dict = Body(...)):
+        try:
+            fid = eng.approve_proposal(pid, body.get("choice", "a"), body.get("buyer", ""), body.get("sizes"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"format_id": fid}
+
+    @app.post("/api/proposals/{pid}/reject")
+    def reject(pid: int):
+        eng.reject_proposal(pid)
+        return {"ok": True}
+
+    @app.post("/api/proposals/{pid}/paste")
+    def paste(pid: int, body: dict = Body(...)):
+        try:
+            eng.paste_reply(pid, body.get("slot", "a"), body.get("text", ""))
+        except (claude_cli.BadReply, ValueError) as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True}
+
+    @app.post("/api/clusters/{cid}/ask-again")
+    def ask_again(cid: int):
+        try:
+            eng.ask_again(cid)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True}
+
+    # ---------------------------------------------------------------- formats, log, claude
+    @app.get("/api/formats")
+    def formats():
+        out = []
+        for r in recipe.load_formats(include_retired=True):
+            st = db.one("SELECT * FROM format_stats WHERE format_id=?", (r.format_id,)) or {}
+            n = db.one("SELECT COUNT(*) n FROM files WHERE format_id=?", (r.format_id,))["n"]
+            out.append(dict(format_id=r.format_id, buyer=r.buyer, source_type=r.source_type, version=r.version, approved_at=r.approved_at,
+                            retired=r.retired, files=n, review_remaining=st.get("review_remaining"), failed=st.get("failed"),
+                            known_sizes=r.known_sizes, rules=rules.describe(db, r.format_id)))
+        return out
+
+    @app.post("/api/formats/{fid}/retire")
+    def retire(fid: str, body: dict = Body(default={})):
+        r = need(recipe.get_format(fid), "format")
+        r.retired = bool(body.get("retired", True))
+        recipe.save_format(r)
+        db.event("info", f"format {fid} {'retired' if r.retired else 'restored'}")
+        return {"ok": True}
+
+    @app.post("/api/formats/{fid}/rules/reset")
+    def reset_rules(fid: str, body: dict = Body(default={})):
+        rules.reset(db, fid, body.get("field"))
+        db.event("info", f"learned rules of {fid} cleared" + (f" ({body['field']})" if body.get("field") else ""))
+        return {"ok": True}
+
+    @app.get("/api/events")
+    def events(limit: int = 200, level: str = ""):
+        q, a = "SELECT id,ts,level,file_id,msg FROM events", []
+        if level:
+            q, a = q + " WHERE level IN (%s)" % ",".join("?" * len(level.split(","))), level.split(",")
+        return db.all(q + " ORDER BY id DESC LIMIT ?", (*a, min(limit, 1000)))
+
+    @app.get("/api/entries")
+    def entries(limit: int = 200):
+        return db.all("SELECT e.id,e.file_id,f.name,e.po_key,e.mode,e.ok,e.erp_ref,e.message,e.screenshot,e.ts FROM entries e "
+                      "LEFT JOIN files f ON f.id=e.file_id ORDER BY e.id DESC LIMIT ?", (min(limit, 1000),))
+
+    @app.get("/api/shots/{name}")
+    def shot(name: str):
+        if not re.fullmatch(r"[\w.\-]+", name) or not (paths.SHOTS / name).is_file():
+            raise HTTPException(404, "no such screenshot")
+        return FileResponse(paths.SHOTS / name)
+
+    @app.post("/api/claude/selftest")
+    def selftest():
+        try:
+            return claude_cli.selftest(db)
+        except claude_cli.ClaudeError as e:
+            return JSONResponse({"ok": False, "error": str(e)})
+
+    @app.get("/api/claude/usage")
+    def usage():
+        return claude_cli.usage_summary(db)
+
+    # ---------------------------------------------------------------- pages
+    app.include_router(mock_erp.router)
+    app.mount("/static", StaticFiles(directory=paths.WEB), name="static")
+
+    @app.get("/")
+    def index():
+        return FileResponse(paths.WEB / "index.html", headers={"Cache-Control": "no-store"})
+
+    return app

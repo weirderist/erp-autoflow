@@ -1,0 +1,41 @@
+{
+  "_note": "EXAMPLE for the multi-screen flow reported for the real ERP, driving the built-in Mock ERP 2 (/mock-erp2/). Copy to config/erp_adapter.json to try it. On site copy it to site/erp_adapter.json (never committed) and replace every selector with what `playwright codegen` recorded and base_url with {env.ERP_URL}.",
+  "base_url": "http://127.0.0.1:{port}/mock-erp2",
+  "login": null,
+  "open_new": [
+    { "do": "goto", "url": "{base_url}/" },
+    { "do": "click", "selector": "#btn-style" },
+    { "do": "click", "selector": "#btn-list-style" },
+    { "do": "expect_row", "text": "{po_number}" }
+  ],
+  "entry": [
+    { "do": "for_each", "over": "lines", "steps": [
+      { "do": "click", "selector": "text=StyleAdd", "in_row": "{po_number}" },
+      { "do": "wait", "selector": "#style" },
+      { "do": "fill", "selector": "#style", "value": "{style}" },
+      { "do": "fill", "selector": ".colour", "value": "{colour}", "if_empty": ".colour" },
+      { "do": "for_each", "over": "sizes", "steps": [
+        { "do": "fill", "selector": ".sz:has(label:text-is(\"{size_name}\")) input", "value": "{size_qty}", "then_press": "Tab" }
+      ] },
+      { "do": "click", "selector": "#save-style", "commit": true },
+      { "do": "wait", "selector": "#modal" },
+      { "do": "click", "selector": "#ok" },
+      { "do": "wait", "selector": "#orders" }
+    ] }
+  ],
+  "readback": {
+    "steps": [
+      { "do": "goto", "url": "{base_url}/" },
+      { "do": "click", "selector": "#btn-style" },
+      { "do": "click", "selector": "#btn-list-style" },
+      { "do": "click", "selector": "text=View", "in_row": "{po_number}" },
+      { "do": "wait", "selector": "#saved" }
+    ],
+    "header": { "po_number": { "selector": "#v-order" } },
+    "lines": {
+      "row_selector": "#saved tbody tr",
+      "cells": { "style": ".c-style", "qty": ".c-qty" },
+      "sizes": { "selector": ".c-sizes .size", "name": ".n", "qty": ".q" }
+    }
+  }
+}

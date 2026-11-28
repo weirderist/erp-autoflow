@@ -1,0 +1,5 @@
+#!/bin/sh
+# blocks a commit that contains company or buyer information (see tools/leak_check.py)
+cd "$(git rev-parse --show-toplevel)" || exit 1
+PY=$(sh tools/hooks/_python.sh) || { echo "pre-commit: no Python found, cannot run the leak check. Commit blocked."; exit 1; }
+$PY tools/leak_check.py --staged

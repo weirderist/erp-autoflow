@@ -1,0 +1,992 @@
+"""Engine: the queue logic and the two worker loops.
+
+prep loop   (always on)   find PDFs -> read (text/OCR) -> match a saved format -> extract -> validate -> route.
+                          While RUNNING it also asks Claude for recipes of unknown formats.
+entry loop  (RUNNING only) takes `ready` files one at a time and enters them into the ERP (rehearsal or live).
+
+File statuses
+  new            found, not analysed yet
+  needs_format   no approved format reads it yet (a proposal is being prepared / waits for a person)
+  needs_review   read, but a person must look (problems, first files of a format, scans with doubtful digits)
+  ready          checked, waiting to be entered
+  entering       being typed into the ERP right now
+  rehearsed      rehearsal done (form filled, not saved)
+  entered        saved in the ERP and read back correctly
+  failed         the ERP step failed before Save; nothing was saved
+  duplicate_file same bytes as another file
+  skipped        a person chose to skip it
+  error          the PDF could not be read
+
+Safety rules that live here: nothing is entered unless validation passed or a person approved; after any live failure or
+read-back mismatch the queue pauses by itself; after a restart a previously running queue comes back PAUSED; a file that was
+mid-entry when the program died goes to review (the ERP may already hold it).
+"""
+import datetime as dt
+import json
+import logging
+import os
+import shutil
+import threading
+import time
+import traceback
+from pathlib import Path
+
+from . import updater, claude_cli, extract as X, fingerprint, localdraft, paths, pdfread, recipe, rules, settings, validate as V
+from .db import DB
+from .erp import Aborted, ERPError, OrderNotFound, Stopped, make_adapter
+from .erp.base import compare_values
+
+log = logging.getLogger("erpflow")
+ACTIVE_BATCH = ("running", "paused", "stopped")
+OPEN_FILE = ("new", "ready", "entering", "needs_format", "needs_review", "failed")      # a batch is complete when no file is in these
+ACTIVE_PROPOSAL = ("waiting", "running", "needs_paste", "awaiting_approval")
+
+
+FIRST_REVIEW = "new format"
+
+
+class _CopiedButNotRemoved(OSError):
+    pass
+
+
+def _safe_move(src, dest):
+    """Copy to a .part name, rename, then delete the original: a power cut never leaves a half-copied PDF under its real name,
+    and never loses the original (at worst the file exists twice and the second one is recognised as a duplicate)."""
+    part = dest.with_name(dest.name + ".part")
+    shutil.copy2(str(src), str(part))
+    os.replace(str(part), str(dest))
+    for attempt in range(5):                                 # Windows: the original may still be open for a moment
+        try:
+            os.remove(str(src))
+            return
+        except OSError:
+            time.sleep(0.2)
+    raise _CopiedButNotRemoved(str(src))
+
+
+def _stamp(ts):
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else ""
+
+
+class Engine:
+    def __init__(self, db=None, adapter_factory=None, claude_runner=None):
+        self.last_seen = time.time()          # last time a window asked for the status (see __main__: the program quits when nobody looks and nothing runs)
+        paths.ensure_dirs()
+        self.db = db or DB()
+        self.adapter_factory = adapter_factory or make_adapter
+        self.claude_runner = claude_runner or claude_cli.run_claude
+        self.adapter = None
+        self.abort = threading.Event()
+        self.stop_threads = threading.Event()
+        self.work = threading.RLock()
+        self.threads = []
+        self.last_error = None
+        self.current = None
+        self._fmt_sig = None
+        if getattr(self.db, "recovered_from", None):
+            self.db.event("error", f"the database was damaged (power cut?) and was restored from {self.db.recovered_from}: check the last orders in the ERP")
+        self._recover()
+        self._adopt_orphans()
+        self._last_backup = 0
+        self._undeletable = set()
+
+    # ------------------------------------------------------------------ state
+    def active_batch(self):
+        return self.db.one("SELECT * FROM batches WHERE status IN ('running','paused','stopped') "
+                           "ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END LIMIT 1")
+
+    def run_state(self):
+        """running | paused | stopped (an emergency-stopped batch) | idle (no batch started)."""
+        b = self.active_batch()
+        return b["status"] if b else "idle"
+
+    def set_run_state(self, s):
+        """Shortcut used by tests: running = resume the active batch or start the oldest waiting one; paused = pause."""
+        if s == "running":
+            b = self.active_batch()
+            if b and b["status"] == "paused":
+                self.batch_resume(b["id"])
+            elif b and b["status"] == "stopped":
+                self.batch_continue(b["id"])
+            elif not b:
+                q = self.db.one("SELECT id FROM batches WHERE status='queued' ORDER BY created LIMIT 1")
+                if q:
+                    self.batch_start(q["id"])
+        elif s == "paused":
+            self.batch_pause()
+
+    # ------------------------------------------------------------------ batches
+    def _batch(self, bid):
+        b = self.db.one("SELECT * FROM batches WHERE id=?", (bid,))
+        if not b:
+            raise ValueError("no such batch")
+        return b
+
+    def _batch_for_new_file(self, now):
+        gap = settings.load()["batch_gap_seconds"]
+        b = self.db.one("SELECT id FROM batches WHERE status='queued' AND started IS NULL AND last_added>=? ORDER BY created DESC LIMIT 1", (now - gap,))
+        if b:
+            return b["id"]
+        base = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(now))
+        bid, n = base, 2
+        while self.db.one("SELECT 1 FROM batches WHERE id=?", (bid,)):
+            bid, n = f"{base}-{n}", n + 1
+        self.db.insert("batches", id=bid, created=now, status="queued", last_added=now)
+        (paths.QUEUE / bid).mkdir(parents=True, exist_ok=True)
+        self.db.event("info", f"batch {bid} created")
+        return bid
+
+    def batch_start(self, bid):
+        b = self._batch(bid)
+        if b["status"] != "queued":
+            raise ValueError("only a waiting batch can be started")
+        act = self.active_batch()
+        if act:
+            raise ValueError(f"batch {act['id']} is still {act['status']}: finish it or cancel it first")
+        self.last_error = None
+        self.abort.clear()
+        self.db.update("batches", bid, status="running", started=b["started"] or time.time(), finished=None, pause_reason=None)
+        self.db.event("info", f"batch {bid} started")
+
+    def batch_pause(self, bid=None):
+        n = self.db.run("UPDATE batches SET status='paused', pause_reason='paused by a person' WHERE status='running'"
+                        + (" AND id=?" if bid else ""), (bid,) if bid else ()).rowcount
+        if n:
+            self.db.event("info", "batch paused (the order being typed is finished first)")
+        elif bid:
+            raise ValueError("this batch is not running")
+
+    def batch_resume(self, bid=None):
+        b = self._batch(bid) if bid else self.active_batch()
+        if not b or b["status"] != "paused":
+            raise ValueError("this batch is not paused")
+        self.last_error = None
+        self.abort.clear()
+        self.db.update("batches", b["id"], status="running", pause_reason=None)
+        self.db.event("info", f"batch {b['id']} resumed")
+
+    def batch_stop(self, bid=None):
+        """Emergency stop: the form being typed is abandoned if Save was not pressed yet."""
+        b = self._batch(bid) if bid else self.active_batch()
+        if not b or b["status"] not in ("running", "paused"):
+            raise ValueError("no batch is running")
+        self.db.update("batches", b["id"], status="stopped", pause_reason="emergency stop")
+        self.abort.set()
+        self.db.event("warn", f"EMERGENCY STOP on batch {b['id']}")
+
+    def batch_continue(self, bid=None):
+        """After an emergency stop: the person has looked at the ERP and wants to carry on."""
+        b = self._batch(bid) if bid else self.active_batch()
+        if not b or b["status"] != "stopped":
+            raise ValueError("this batch was not emergency-stopped")
+        self.last_error = None
+        self.abort.clear()
+        self.db.update("batches", b["id"], status="running", pause_reason=None)
+        self.db.event("info", f"batch {b['id']} continued")
+
+    def batch_cancel(self, bid):
+        b = self._batch(bid)
+        if b["status"] not in ("queued", "paused", "stopped"):
+            raise ValueError("a running batch must be paused first" if b["status"] == "running" else "this batch is already finished")
+        if self.db.one("SELECT 1 FROM files WHERE batch_id=? AND status='entering'", (bid,)):
+            raise ValueError("an order of this batch is being typed right now: wait a moment and try again")
+        n = self.db.run("UPDATE files SET status='skipped', reason='batch cancelled', updated=? WHERE batch_id=? AND status IN "
+                        "('new','ready','needs_format','needs_review','failed')", (time.time(), bid)).rowcount
+        self.db.run("UPDATE proposals SET status='cancelled' WHERE status IN ('waiting','needs_paste') AND sample_file_id IN "
+                    "(SELECT id FROM files WHERE batch_id=?)", (bid,))
+        self.db.update("batches", bid, status="cancelled", finished=time.time(), pause_reason=None)
+        self.db.event("warn", f"batch {bid} cancelled ({n} file(s) not entered)")
+
+    def _finish_batches(self):
+        for b in self.db.all("SELECT id FROM batches WHERE status='running'"):
+            ph = ",".join("?" * len(OPEN_FILE))
+            if not self.db.one(f"SELECT 1 FROM files WHERE batch_id=? AND status IN ({ph}) LIMIT 1", (b["id"], *OPEN_FILE)):
+                self.db.update("batches", b["id"], status="completed", finished=time.time())
+                self.db.event("info", f"batch {b['id']} completed")
+
+    def rehearsal(self):
+        v = self.db.kv_get("rehearsal")
+        return settings.load()["entry"]["rehearsal"] if v is None else bool(v)
+
+    def set_rehearsal(self, on):
+        self.db.kv_set("rehearsal", bool(on))
+        self.db.event("warn" if not on else "info", "mode -> " + ("REHEARSAL" if on else "LIVE (records will be saved)"))
+
+    def _recover(self):
+        for f in self.db.all("SELECT id FROM files WHERE status='entering'"):
+            n = self._saved_note(f["id"], len(json.loads(self.db.one("SELECT extracted_json FROM files WHERE id=?", (f["id"],))["extracted_json"] or "{}").get("lines", [])))
+            self.db.set_file(f["id"], "needs_review", reason="the program (or the PC) stopped while this file was being entered. " + n +
+                             "Check the ERP for this order, then approve to enter only what is missing.")
+            self.db.event("error", "interrupted entry found at start-up", f["id"])
+        self.db.run("UPDATE proposals SET status='waiting' WHERE status='running'")
+        if self.db.run("UPDATE batches SET status='paused', pause_reason='the program was restarted' WHERE status='running'").rowcount:
+            self.db.event("warn", "the program was restarted: the batch is PAUSED, press Resume to continue")
+
+    def _adopt_orphans(self):
+        """After a power cut a PDF can sit in queue/<batch>/ without a database row (moved, but not registered yet): register it now.
+        Half-copied *.part files are removed."""
+        n = 0
+        for part in paths.QUEUE.glob("*/*.part"):
+            try:
+                part.unlink()
+            except OSError:
+                pass
+        known = {r["path"] for r in self.db.all("SELECT path FROM files")}
+        for folder in sorted(p for p in paths.QUEUE.iterdir() if p.is_dir()):
+            for pdf in sorted(folder.glob("*.pdf")):
+                if str(pdf) in known:
+                    continue
+                try:
+                    sha = pdfread.sha256_of(pdf)
+                except OSError:
+                    continue
+                bid, now = folder.name, time.time()
+                b = self.db.one("SELECT id, status FROM batches WHERE id=?", (bid,))
+                if not b:
+                    self.db.insert("batches", id=bid, created=pdf.stat().st_mtime, status="queued", last_added=now)
+                elif b["status"] in ("completed", "cancelled"):
+                    self.db.update("batches", bid, status="paused", finished=None, pause_reason="a file was found that was not registered: press Resume")
+                dup = self.db.one("SELECT id FROM files WHERE sha256=?", (sha,))
+                row = dict(path=str(pdf), name=pdf.name, sha256=sha, size=pdf.stat().st_size, first_seen=now, updated=now, batch_id=bid)
+                if dup:
+                    self.db.insert("files", status="duplicate_file", reason=f"identical to file #{dup['id']}", **row)
+                else:
+                    self.db.insert("files", status="new", **row)
+                n += 1
+        if n:
+            self.db.event("warn", f"{n} PDF(s) in the queue folder were not registered (the PC stopped in between): registered now")
+        return n
+
+    # ------------------------------------------------------------------ inbox
+    def scan_inbox(self):
+        """Every stable PDF in the inbox is moved at once into queue/<batch id>/ and registered. Returns how many new files."""
+        n, bid = 0, None
+        for p in sorted(paths.INBOX.rglob("*")):
+            if p.suffix.lower() != ".pdf" or not p.is_file():
+                continue
+            if time.time() - p.stat().st_mtime < 2:          # still being copied
+                continue
+            try:
+                sha = pdfread.sha256_of(p)
+            except OSError:
+                continue
+            now = time.time()
+            bid = bid or self._batch_for_new_file(now)
+            dest = paths.QUEUE / bid / p.name
+            k = 2
+            while dest.exists():
+                dest = dest.with_name(f"{p.stem}_{k}{p.suffix}")
+                k += 1
+            if str(p) in self._undeletable:
+                continue                                     # already registered from here; the original could not be removed
+            try:
+                _safe_move(p, dest)
+            except _CopiedButNotRemoved:
+                self._undeletable.add(str(p))                # the copy in the queue is complete: register it, leave the original alone
+                self.db.event("warn", f"{p.name}: copied to the queue, but the original in the inbox could not be removed (open in another program?). "
+                                      "Delete it by hand when closed.")
+            except OSError:                                  # locked by another program, disk problem: try again at the next scan
+                continue
+            dup = self.db.one("SELECT id FROM files WHERE sha256=?", (sha,))
+            row = dict(path=str(dest), name=p.name, sha256=sha, size=dest.stat().st_size, first_seen=now, updated=now, batch_id=bid)
+            if dup:
+                self.db.insert("files", status="duplicate_file", reason=f"identical to file #{dup['id']}", **row)
+            else:
+                self.db.insert("files", status="new", **row)
+                n += 1
+            self.db.update("batches", bid, last_added=now)
+        return n
+
+    # ------------------------------------------------------------------ analysis
+    def analyze_pending(self, limit=1):
+        did = 0
+        for f in self.db.all("SELECT id FROM files WHERE status='new' ORDER BY id LIMIT ?", (limit,)):
+            with self.work:
+                self.analyze_file(f["id"])
+            did += 1
+        return did
+
+    def _load(self, f):
+        return pdfread.load_doc(f["path"], f["sha256"])
+
+    def analyze_file(self, fid):
+        f = self.db.one("SELECT * FROM files WHERE id=?", (fid,))
+        if not f or f["status"] != "new":
+            return
+        try:
+            doc = self._load(f)
+        except pdfread.PdfError as e:
+            self.db.set_file(fid, "error", reason=str(e))
+            self.db.event("error", f"{f['name']}: {e}", fid)
+            return
+        except Exception as e:
+            self.db.set_file(fid, "error", reason=f"unexpected error while reading: {type(e).__name__}: {e}")
+            self.db.event("error", traceback.format_exc()[-600:], fid)
+            return
+        cfg = settings.load()
+        best, score = fingerprint.best_match(doc, recipe.load_formats())
+        self.db.set_file(fid, source_type=doc.source_type, pages=len(doc.pages), match_score=round(score, 3))
+        if best and score >= cfg["match_auto"]:
+            self._extract_and_route(fid, doc, best, score)
+        else:
+            self._to_cluster(fid, doc, best, score)
+
+    def _stats(self, format_id):
+        r = self.db.one("SELECT * FROM format_stats WHERE format_id=?", (format_id,))
+        if not r:
+            self.db.insert("format_stats", format_id=format_id, review_remaining=settings.load()["review_first_n"])
+            r = self.db.one("SELECT * FROM format_stats WHERE format_id=?", (format_id,))
+        return r
+
+    def _learn(self, fid):
+        f = self.db.one("SELECT format_id, extracted_json FROM files WHERE id=?", (fid,))
+        if f and f["format_id"] and f["extracted_json"]:
+            rules.learn(self.db, f["format_id"], fid, json.loads(f["extracted_json"]))
+
+    def _queued_first_reviews(self, format_id, fid):
+        """Files of this format already waiting for their 'first files' check count against the quota, so 50 files read at once do not all need checking."""
+        return self.db.one("SELECT COUNT(*) n FROM files WHERE format_id=? AND status='needs_review' AND id<>? AND reason LIKE ?",
+                           (format_id, fid, FIRST_REVIEW + "%"))["n"]
+
+    def _extract_and_route(self, fid, doc, fmt, score, reviewed=False):
+        cfg = settings.load()
+        ex = X.extract(doc, fmt, cfg["ocr"]["conf_min"])
+        probs = V.validate(ex, db=self.db, file_id=fid, format_id=fmt.format_id)
+        verdict = V.worst(probs)
+        st = self._stats(fmt.format_id)
+        base = dict(format_id=fmt.format_id, buyer=fmt.buyer, match_score=round(score, 3), cluster_id=None,
+                    extracted_json=json.dumps(ex), problems_json=json.dumps(probs))
+        if verdict == "structural":
+            self.db.update("format_stats", fmt.format_id, key="format_id", failed=st["failed"] + 1)
+            why = "; ".join(p["msg"] for p in probs if p["kind"] == "structural")[:300]
+            self.db.set_file(fid, "needs_review", reason=f"the saved format '{fmt.format_id}' did not read this file properly: {why}", **base)
+            if (st["failed"] + 1) % 3 == 0:                       # three failures of one format: ask for a repaired version
+                self._to_cluster(fid, doc, fmt, 1.0, repair=[p["msg"] for p in probs if p["kind"] == "structural"])
+        elif verdict == "review":
+            self.db.set_file(fid, "needs_review", reason="; ".join(p["msg"] for p in probs)[:400], **base)
+        elif not reviewed and st["review_remaining"] - self._queued_first_reviews(fmt.format_id, fid) > 0:
+            self.db.set_file(fid, "needs_review", reason=f"{FIRST_REVIEW}: the first {settings.load()['review_first_n']} files are checked by a person "
+                             f"({st['review_remaining']} left for this format)", **base)
+        else:
+            self.db.set_file(fid, "ready", reason=None, **base)
+            self.db.update("format_stats", fmt.format_id, key="format_id", auto_ok=st["auto_ok"] + 1)
+
+    # ------------------------------------------------------------------ clusters and proposals
+    def _assign_cluster(self, doc):
+        cfg = settings.load()
+        toks = fingerprint.token_set(doc)
+        best, best_s = None, 0.0
+        for c in self.db.all("SELECT * FROM clusters WHERE source_type=?", (doc.source_type,)):
+            counts = json.loads(c["token_counts"])
+            tpl = fingerprint.template_tokens(counts, c["n"])
+            sim = fingerprint.jaccard(toks, tpl) if c["n"] < 2 else (len(toks & tpl) / len(tpl) if tpl else 0.0)
+            if sim > best_s:
+                best, best_s = c, sim
+        if best is not None and best_s >= cfg["cluster_jaccard"]:
+            counts = json.loads(best["token_counts"])
+            for t in toks:
+                counts[t] = counts.get(t, 0) + 1
+            self.db.update("clusters", best["id"], n=best["n"] + 1, token_counts=json.dumps(counts))
+            return best["id"]
+        return self.db.insert("clusters", source_type=doc.source_type, n=1, token_counts=json.dumps({t: 1 for t in toks}), created=time.time())
+
+    def _to_cluster(self, fid, doc, best, score, repair=None):
+        cfg = settings.load()
+        cid = self._assign_cluster(doc)
+        if repair:
+            kind, agents, base = "repair", 1, best.format_id
+        elif best is not None and score >= cfg["match_one_agent"]:
+            kind, agents, base = "variant", 1, best.format_id
+        else:
+            kind, agents, base = "new", 2, None
+        why = {"new": "unknown format (not seen before)", "variant": f"looks like '{base}' but only {score:.0%} match",
+               "repair": f"saved format '{base}' failed on this document"}[kind]
+        if not repair:
+            self.db.set_file(fid, "needs_format", reason=why, cluster_id=cid)
+        else:
+            self.db.set_file(fid, cluster_id=cid)
+        cl = self.db.one("SELECT blocked FROM clusters WHERE id=?", (cid,))
+        has = self.db.one(f"SELECT id FROM proposals WHERE cluster_id=? AND status IN ({','.join('?' * len(ACTIVE_PROPOSAL))})",
+                          (cid, *ACTIVE_PROPOSAL))
+        if not has and not cl["blocked"]:
+            now = time.time()
+            self.db.insert("proposals", cluster_id=cid, kind=kind, base_format=base, agents_needed=agents, status="waiting",
+                           sample_file_id=fid, problems_json=json.dumps(repair or []), created=now, updated=now)
+            self.db.event("info", f"new format request #{cid}: {why} ({agents} agent{'s' if agents > 1 else ''})", fid)
+
+    def process_proposals(self):
+        now = time.time()
+        p = self.db.one("SELECT * FROM proposals WHERE status='waiting' AND (retry_after IS NULL OR retry_after<=?) ORDER BY id LIMIT 1", (now,))
+        if not p:
+            return False
+        with self.work:
+            self._run_proposal(p["id"])
+        return True
+
+    def _run_proposal(self, pid):
+        p = self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))
+        if not p or p["status"] != "waiting":
+            return
+        sample = self.db.one("SELECT * FROM files WHERE id=?", (p["sample_file_id"],))
+        doc = self._load(sample)
+        base = recipe.get_format(p["base_format"]) if p["base_format"] else None
+        system, prompt = claude_cli.build_request(p["kind"], doc, existing=base, problems=json.loads(p["problems_json"] or "[]"))
+        req = claude_cli.paste_request_text(system, prompt)
+        self.db.update("proposals", pid, request_text=req, updated=time.time())
+        if p["kind"] == "new" and not p["draft_a"] and settings.load().get("local_draft", True):
+            d = localdraft.draft(doc)
+            if d:                          # plainly laid out: no Claude call, no tokens. The draft was already proved on the sample.
+                self.db.update("proposals", pid, draft_a=json.dumps(d.model_dump()), draft_b=None, agents_needed=1, status="running", error=None, updated=time.time())
+                self.evaluate_proposal(pid)
+                row = self.db.one("SELECT report_json, status FROM proposals WHERE id=?", (pid,))
+                rep = json.loads(row["report_json"] or "{}")
+                rep["local"] = True
+                self.db.update("proposals", pid, report_json=json.dumps(rep))
+                self.db.event("info", f"format request {pid}: drafted by the built-in reader (Claude not used)")
+                return
+        slots = ["draft_a", "draft_b"][:p["agents_needed"]]
+        if settings.load()["claude"]["mode"] == "paste":
+            self.db.update("proposals", pid, status="needs_paste", error=None)
+            return
+        self.db.update("proposals", pid, status="running")
+        for slot in slots:
+            if self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))[slot]:
+                continue
+            try:
+                draft = self.claude_runner(self.db, system, prompt, kind=p["kind"], proposal_id=pid)
+            except claude_cli.ClaudeCapped as e:
+                self.db.update("proposals", pid, status="waiting", retry_after=e.retry_after, error=str(e), updated=time.time())
+                self.db.event("warn", f"Claude: {e}; will retry later")
+                return
+            except claude_cli.ClaudeUnavailable as e:
+                self.db.update("proposals", pid, status="needs_paste", error=str(e), updated=time.time())
+                self.db.event("warn", f"Claude not usable ({e}); copy/paste fallback offered")
+                return
+            except claude_cli.ClaudeError as e:
+                att = p["attempts"] + 1
+                p["attempts"] = att
+                self.db.update("proposals", pid, attempts=att, error=str(e), updated=time.time(),
+                               status="waiting" if att < 3 else "needs_paste", retry_after=time.time() + 30)
+                self.db.event("warn", f"Claude call failed (attempt {att}): {e}")
+                return
+            self.db.update("proposals", pid, **{slot: json.dumps(draft.model_dump())})
+        self.evaluate_proposal(pid)
+
+    def evaluate_proposal(self, pid):
+        """Run each draft on the sample PDF, check it, compare the agents, and put it in front of a person."""
+        p = self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))
+        sample = self.db.one("SELECT * FROM files WHERE id=?", (p["sample_file_id"],))
+        doc = self._load(sample)
+        cfg = settings.load()
+        out, report = {}, {"problems": {}, "diffs": []}
+        for slot, col in (("a", "draft_a"), ("b", "draft_b")):
+            if not p[col]:
+                continue
+            d = recipe.RecipeDraft.model_validate_json(p[col])
+            r = recipe.Recipe(**d.model_dump(), format_id="proposal", source_type=doc.source_type)
+            ex = X.extract(doc, r, cfg["ocr"]["conf_min"])
+            out[slot] = ex
+            report["problems"][slot] = [pr["msg"] for pr in V.validate(ex, db=self.db, file_id=sample["id"])]
+        if "a" in out and "b" in out:
+            report["diffs"] = X.diff_extractions(out["a"], out["b"])
+        have = len(out)
+        status = "awaiting_approval" if have >= p["agents_needed"] else "needs_paste"
+        self.db.update("proposals", pid, status=status, values_a=json.dumps(out.get("a")) if "a" in out else None,
+                       values_b=json.dumps(out.get("b")) if "b" in out else None, report_json=json.dumps(report), error=None, updated=time.time())
+        self.db.event("info", f"format request {pid} is ready for approval" if status == "awaiting_approval" else f"format request {pid}: waiting for another reply")
+
+    def paste_reply(self, pid, slot, text):
+        """A person pasted Claude's JSON reply (copy/paste mode)."""
+        d = claude_cli.parse_reply(text)                      # raises BadReply with a readable message
+        col = "draft_a" if slot == "a" else "draft_b"
+        self.db.update("proposals", pid, **{col: json.dumps(d.model_dump())})
+        p = self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))
+        if p["draft_a"] and (p["agents_needed"] < 2 or p["draft_b"]):
+            self.evaluate_proposal(pid)
+        else:
+            self.db.update("proposals", pid, status="needs_paste", updated=time.time())
+
+    def approve_proposal(self, pid, choice, buyer, sizes=None):
+        with self.work:
+            p = self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))
+            if not p or p["status"] != "awaiting_approval":
+                raise ValueError("this format request is not waiting for approval")
+            col = "draft_a" if choice == "a" else "draft_b"
+            if not p[col]:
+                raise ValueError("that agent has no recipe")
+            buyer = (buyer or "").strip()
+            if not buyer:
+                raise ValueError("the buyer / company name is required")
+            sample = self.db.one("SELECT * FROM files WHERE id=?", (p["sample_file_id"],))
+            doc = self._load(sample)
+            d = recipe.RecipeDraft.model_validate_json(p[col])
+            tmp = recipe.Recipe(**d.model_dump(), format_id="proposal", source_type=doc.source_type)
+            # size names come from the person's confirmation (an OCR misread such as "Ss" must not be learned as a size)
+            if sizes is None:
+                sizes = X.size_names(X.extract(doc, tmp, settings.load()["ocr"]["conf_min"]))
+            sizes = [s.strip() for s in sizes if s and s.strip()]
+            r = recipe.approve_draft(d, buyer, doc.source_type, sample["sha256"], known_sizes=sizes)
+            self.db.insert("format_stats", format_id=r.format_id, review_remaining=settings.load()["review_first_n"])
+            self.db.update("proposals", pid, status="approved", updated=time.time())
+            self.db.event("info", f"format approved: {r.format_id} ({r.buyer})")
+            # the sample file was just checked by a person: it skips the first-files review; the others are re-read
+            self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format' AND id<>?", (p["cluster_id"], sample["id"]))
+            self.db.set_file(sample["id"], "new", reason=None)
+            self._extract_and_route(sample["id"], doc, r, 1.0, reviewed=True)
+            self._learn(sample["id"])
+            return r.format_id
+
+    def reject_proposal(self, pid):
+        p = self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))
+        self.db.update("proposals", pid, status="rejected", updated=time.time())
+        self.db.update("clusters", p["cluster_id"], blocked=1)
+        self.db.run("UPDATE files SET reason='the proposed format was rejected; press Ask again to request another' "
+                    "WHERE cluster_id=? AND status='needs_format'", (p["cluster_id"],))
+        self.db.event("info", f"format request {pid} rejected")
+
+    def ask_again(self, cluster_id):
+        self.db.update("clusters", cluster_id, blocked=0)
+        f = self.db.one("SELECT * FROM files WHERE cluster_id=? AND status='needs_format' ORDER BY id LIMIT 1", (cluster_id,))
+        if not f:
+            raise ValueError("no waiting files in that group")
+        self.db.set_file(f["id"], "new", reason=None)
+        self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format'", (cluster_id,))
+
+    def reanalyze_waiting(self):
+        """Saved formats changed (git pull, approval): read waiting files again."""
+        for p in self.db.all("SELECT id FROM proposals WHERE status IN ('waiting','needs_paste')"):
+            self.db.update("proposals", p["id"], status="cancelled")
+        n = self.db.run("UPDATE files SET status='new', reason=NULL WHERE status='needs_format'").rowcount
+        return n
+
+    def _prune_and_watch_formats(self):
+        sig = tuple(sorted((f.name, f.stat().st_mtime) for f in paths.FORMATS.glob("*.json")))
+        if self._fmt_sig is not None and sig != self._fmt_sig:
+            if self.reanalyze_waiting():
+                self.db.event("info", "saved formats changed: waiting files are being read again")
+        self._fmt_sig = sig
+        self.db.run("UPDATE proposals SET status='cancelled' WHERE status IN ('waiting','needs_paste','awaiting_approval') AND "
+                    "NOT EXISTS (SELECT 1 FROM files WHERE files.cluster_id=proposals.cluster_id AND files.status='needs_format')")
+
+    # ------------------------------------------------------------------ review
+    def review_file(self, fid, action, values=None, override=False):
+        """-> list of remaining problems (empty = done). action: approve | skip."""
+        with self.work:
+            f = self.db.one("SELECT * FROM files WHERE id=?", (fid,))
+            if not f or f["status"] not in ("needs_review", "failed", "rehearsed"):
+                raise ValueError("this file is not waiting for review")
+            if action == "skip":
+                self.db.set_file(fid, "skipped", reason="skipped by a person")
+                return []
+            ex = json.loads(f["extracted_json"])
+            edited = False
+            if values:
+                ex["header"].update(values.get("header", {}))
+                ex["lines"] = values["lines"]
+                ex["low_conf"], ex["warnings"] = [], []      # a person has looked at every value
+                edited = True
+            probs = V.validate(ex, db=self.db, file_id=fid)
+            hard = [p for p in probs if p["kind"] == "structural"]
+            soft = [p for p in probs if p["kind"] != "structural"]
+            if hard or (soft and not override):
+                return probs
+            self.db.set_file(fid, "ready", reason=None, extracted_json=json.dumps(ex), problems_json=json.dumps(probs), edited=int(edited))
+            self._learn(fid)
+            if f["format_id"]:
+                st = self._stats(f["format_id"])
+                self.db.update("format_stats", f["format_id"], key="format_id", reviewed_ok=st["reviewed_ok"] + 1,
+                               review_remaining=max(0, st["review_remaining"] - 1))
+            self.db.event("info", "approved by a person" + (" (values edited)" if edited else "") + (" (overriding warnings)" if soft else ""), fid)
+            return []
+
+    def requeue_rehearsed(self):
+        """After the person switches to LIVE: rehearsed files are entered for real."""
+        ids = [r["batch_id"] for r in self.db.all("SELECT DISTINCT batch_id FROM files WHERE status='rehearsed'")]
+        n = self.db.run("UPDATE files SET status='ready' WHERE status='rehearsed'").rowcount
+        for bid in ids:        # a batch that only finished in practice must be started again, by a person, to enter for real
+            self.db.run("UPDATE batches SET status='queued', finished=NULL, pause_reason='practice run done: waiting to be entered for real' "
+                        "WHERE id=? AND status='completed'", (bid,))
+        return n
+
+    # ------------------------------------------------------------------ entry
+    def _pause(self, why):
+        self.last_error = why
+        self.db.run("UPDATE batches SET status='paused', pause_reason=? WHERE status='running'", (str(why)[:300],))
+        self.db.event("error", f"queue PAUSED: {why}")
+
+    def _drop_adapter(self):
+        try:
+            if self.adapter:
+                self.adapter.close()
+        finally:
+            self.adapter = None
+
+    # ------------------------------------------------------------------ protection against half-saved orders
+    def _line_state(self, fid):
+        return {r["line_no"]: r["state"] for r in self.db.all("SELECT line_no, state FROM line_commits WHERE file_id=?", (fid,))}
+
+    def _line_hook(self, fid):
+        def hook(state, n):
+            self.db.run("INSERT INTO line_commits(file_id, line_no, state, ts) VALUES(?,?,?,?) "
+                        "ON CONFLICT(file_id, line_no) DO UPDATE SET state=excluded.state, ts=excluded.ts", (fid, n, state, time.time()))
+        return hook
+
+    def _saved_note(self, fid, total):
+        st = self._line_state(fid)
+        saved = sorted(n for n, v in st.items() if v == "saved" and n)
+        unsure = sorted(n for n, v in st.items() if v == "intent" and n)
+        if not saved and not unsure:
+            return ""
+        t = f"{len(saved)} of {total} line(s) were saved in the ERP before this stopped"
+        if unsure:
+            t += f"; line(s) {', '.join(map(str, unsure))} may or may not have been saved"
+        return t + ". "
+
+    def _resolve_progress(self, row, values):
+        """A file that was interrupted earlier. Returns (skip_lines, problem). Pending ('intent') lines are looked up in the ERP:
+        present -> saved, absent -> will be typed. problem is a text when a person must look first."""
+        fid = row["id"]
+        st = self._line_state(fid)
+        if not st:
+            return set(), None
+        if 0 in st:
+            return set(), ("an earlier attempt pressed Save for the WHOLE order and was interrupted: check in the ERP whether the order exists "
+                           "(delete it there if it is incomplete), then use Skip, or approve to enter it again")
+        pending = sorted(n for n, v in st.items() if v == "intent")
+        if pending:
+            try:
+                if self.adapter is None:
+                    self.adapter = self.adapter_factory()
+                    self.adapter.start()
+                seen = self.adapter.peek(values)
+            except Exception as e:
+                seen = None
+                self.db.event("warn", f"could not look into the ERP: {e}", fid)
+            if seen is None or "lines" not in seen:
+                return set(), (f"line(s) {', '.join(map(str, pending))} may or may not have been saved before the interruption and the ERP could "
+                               "not be asked: check the order in the ERP, then approve again")
+            for n in pending:
+                if n > len(values["lines"]):
+                    continue
+                one = {"header": {}, "lines": [values["lines"][n - 1]]}
+                if any(not compare_values(one, {"lines": [e]}) for e in seen["lines"]):
+                    self._line_hook(fid)("saved", n)                # it did go through
+                    self.db.event("warn", f"line {n} was found in the ERP: not typed again", fid)
+                else:
+                    self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=?", (fid, n))
+        return {n for n, v in self._line_state(fid).items() if v == "saved" and n}, None
+
+    def _wait_for_erp(self):
+        """Before every order: is the ERP reachable? Waits up to entry.network_wait_s; True = go ahead. Nothing is touched while it is down."""
+        probe = self.adapter
+        if probe is None:
+            try:
+                probe = self.adapter_factory()
+            except Exception:
+                return True
+        if probe.reachable():
+            return True
+        limit = settings.load()["entry"].get("network_wait_s", 300)
+        t0 = time.time()
+        self.db.event("warn", "the ERP cannot be reached: waiting for the network")
+        try:
+            while time.time() - t0 < limit:
+                self.current = "waiting for the ERP network…"
+                if self.stop_threads.wait(5) or self.run_state() != "running":
+                    return False
+                if probe.reachable():
+                    self.db.event("info", "the ERP is reachable again")
+                    return True
+        finally:
+            self.current = None
+        self._pause("The ERP cannot be reached (network or server down). Nothing was entered. Press Resume when it is back.")
+        return False
+
+    def enter_next(self):
+        row = self.db.one("SELECT f.* FROM files f JOIN batches b ON b.id=f.batch_id WHERE f.status='ready' AND b.status='running' "
+                          "ORDER BY f.id LIMIT 1")
+        if not row:
+            self._finish_batches()
+            return False
+        fid = row["id"]
+        ex = json.loads(row["extracted_json"])
+        values = {"header": ex["header"], "lines": ex["lines"]}
+        rehearsal = self.rehearsal()
+        po_key = V.po_key(ex["header"])
+        if not rehearsal:
+            dup = self.db.one("SELECT file_id FROM entries WHERE po_key=? AND ok=1 AND mode='live' AND file_id IS NOT ?", (po_key, fid))
+            if po_key and dup:
+                self.db.set_file(fid, "needs_review", reason=f"this purchase order was already entered (file #{dup['file_id']})")
+                return True
+        if not self._wait_for_erp():
+            return True                                             # the file stays 'ready'; the batch is paused (or the person paused it)
+        skip = set()
+        if not rehearsal:
+            skip, problem = self._resolve_progress(row, values)
+            if problem:
+                self.db.set_file(fid, "needs_review", reason=problem)
+                self._drop_adapter()
+                return True
+        self.db.set_file(fid, "entering", reason=None)
+        self.current = row["name"]
+        self.abort.clear()
+        rec = dict(file_id=fid, po_key=po_key, mode="rehearsal" if rehearsal else "live", ts=time.time(), ok=0)
+        try:
+            if self.adapter is None:
+                self.adapter = self.adapter_factory()
+                self.adapter.start()
+            res = self.adapter.enter(values, rehearsal, self.abort, f"f{fid}", skip_lines=skip, hook=None if rehearsal else self._line_hook(fid))
+        except Aborted:
+            self.db.set_file(fid, "ready", reason="emergency stop pressed before Save: nothing was saved")
+            self._drop_adapter()
+            return True
+        except OrderNotFound as e:                              # this file only: nothing was saved, the batch carries on
+            self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
+            self.db.set_file(fid, "needs_review", reason=f"ERP: {e}. Nothing was entered for this file.")
+            self.db.event("warn", f"order not found in the ERP: {e}", fid)
+            self._drop_adapter()
+            return True
+        except Stopped as e:                                     # emergency stop between two lines: the order is partly in the ERP
+            self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
+            self.db.set_file(fid, "needs_review", reason=self._saved_note(fid, len(values["lines"])) +
+                             "Look at the order in the ERP, then approve this file to enter ONLY the remaining lines.")
+            self.db.event("warn", f"emergency stop mid-order: {e}", fid)
+            self._drop_adapter()
+            return True
+        except ERPError as e:
+            committed = getattr(e, "committed", False)
+            self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
+            if committed:
+                self.db.set_file(fid, "needs_review", reason=f"ERP problem AFTER Save: " + self._saved_note(fid, len(values["lines"])) +
+                                 f"Check the ERP for this order, then approve to enter only what is missing. {e}")
+            elif self.db.one("SELECT COUNT(*) n FROM entries WHERE file_id=? AND ok=0 AND mode=?", (fid, rec["mode"]))["n"] <= 2:
+                # nothing was saved (network blip, slow page): the file goes back to ready and is tried again when the person presses Resume
+                self.db.set_file(fid, "ready", reason=f"not saved ({str(e)[:160]}); it will be tried again when you press Resume")
+            else:
+                self.db.set_file(fid, "failed", reason=str(e)[:400])
+            self.db.event("error", f"entry failed: {e}", fid)
+            self._drop_adapter()
+            if settings.load()["entry"]["pause_on_failure"]:
+                self._pause(f"{row['name']}: {e}")
+            return True
+        except Exception as e:                                  # unknown state of the ERP page: assume the worst
+            self.db.insert("entries", message=f"{type(e).__name__}: {e}"[:500], **rec)
+            self.db.set_file(fid, "failed" if rehearsal else "needs_review",
+                             reason=f"unexpected error ({type(e).__name__}: {e}); " + ("" if rehearsal else self._saved_note(fid, len(values["lines"])) + "check the ERP before entering it again"))
+            self.db.event("error", traceback.format_exc()[-800:], fid)
+            self._drop_adapter()
+            self._pause(f"unexpected error on {row['name']}: {e}")
+            return True
+        finally:
+            self.current = None
+        rec.update(erp_ref=res.erp_ref, typed_json=json.dumps(values), readback_json=json.dumps(res.readback),
+                   screenshot=res.screenshot, message=res.message)
+        if res.rehearsal:
+            self.db.insert("entries", **{**rec, "ok": 1})
+            self.db.set_file(fid, "rehearsed", reason=None)
+            self._learn(fid)
+        elif res.ok:
+            self.db.insert("entries", **{**rec, "ok": 1})
+            self.db.set_file(fid, "entered", reason=f"ERP reference {res.erp_ref}" if res.erp_ref else None)
+            self._learn(fid)
+        else:
+            self.db.insert("entries", **{**rec, "ok": 0, "message": "; ".join(res.mismatches)[:900]})
+            self.db.set_file(fid, "needs_review", reason="READ-BACK MISMATCH: the ERP record differs from what was typed: " + "; ".join(res.mismatches)[:400])
+            self._pause(f"read-back mismatch on {row['name']}: the record in the ERP may be wrong")
+        time.sleep(settings.load()["entry"]["delay_s"])
+        return True
+
+    # ------------------------------------------------------------------ threads
+    def _prep_loop(self):
+        last_scan = last_watch = 0
+        while not self.stop_threads.is_set():
+            did = False
+            try:
+                if time.time() - self._last_backup > 1800:
+                    self._last_backup = time.time()
+                    self.db.backup()
+                if time.time() - last_scan > 5:
+                    self.scan_inbox()
+                    last_scan = time.time()
+                if time.time() - last_watch > 10:
+                    self._prune_and_watch_formats()
+                    last_watch = time.time()
+                did = bool(self.analyze_pending(1))
+                if self.run_state() == "running":
+                    did = self.process_proposals() or did
+            except Exception:
+                self.db.event("error", "prep loop: " + traceback.format_exc()[-700:])
+            if not did:
+                self.stop_threads.wait(1.0)
+
+    def _entry_loop(self):
+        while not self.stop_threads.is_set():
+            did = False
+            try:
+                did = self.enter_next()
+                if not did and self.adapter is not None and self.run_state() != "running":
+                    self._drop_adapter()                        # close the browser while paused / stopped
+            except Exception:
+                self.db.event("error", "entry loop: " + traceback.format_exc()[-700:])
+                self._pause("internal error in the entry loop (see Log)")
+            if not did:
+                self.stop_threads.wait(1.0)
+
+    def start_threads(self):
+        for fn in (self._prep_loop, self._entry_loop):
+            t = threading.Thread(target=fn, daemon=True, name=fn.__name__)
+            t.start()
+            self.threads.append(t)
+
+    def shutdown(self):
+        self.stop_threads.set()
+        self.abort.set()
+        for t in self.threads:
+            t.join(timeout=5)
+        self._drop_adapter()
+
+    # ------------------------------------------------------------------ history, export, tidy-up
+    def batch_rows(self, bid=None):
+        """One row per PDF (of one batch, or of all) for the CSV report: what was read, what happened, and the ERP reference."""
+        q = ("SELECT f.id, f.batch_id, f.name, f.status, f.reason, f.buyer, f.format_id, f.extracted_json, f.first_seen, f.updated, "
+             "b.created FROM files f LEFT JOIN batches b ON b.id=f.batch_id ")
+        rows = self.db.all(q + ("WHERE f.batch_id=? " if bid else "") + "ORDER BY b.created DESC, f.id", (bid,) if bid else ())
+        out = []
+        for r in rows:
+            ex = json.loads(r["extracted_json"]) if r["extracted_json"] else {}
+            h = ex.get("header", {})
+            e = self.db.one("SELECT mode, ok, erp_ref, message, ts FROM entries WHERE file_id=? ORDER BY id DESC LIMIT 1", (r["id"],))
+            lines = ex.get("lines", [])
+            qty = sum((ln.get("qty") or 0) for ln in lines if isinstance(ln.get("qty"), (int, float)))
+            out.append({
+                "batch": r["batch_id"], "batch_created": _stamp(r["created"]), "file": r["name"], "status": r["status"],
+                "buyer": h.get("buyer") or r["buyer"] or "", "po_number": h.get("po_number", ""), "lines": len(lines), "total_qty": qty,
+                "entered_as": (("practice" if e["mode"] == "rehearsal" else "live") if e else ""), "entered_ok": ("" if not e else ("yes" if e["ok"] else "no")),
+                "erp_ref": (e or {}).get("erp_ref") or "", "entered_at": _stamp(e["ts"]) if e else "",
+                "note": (r["reason"] or (e or {}).get("message") or "")[:300],
+            })
+        return out
+
+    def batch_csv(self, bid=None):
+        import csv
+        import io
+        rows = self.batch_rows(bid)
+        buf = io.StringIO()
+        cols = ["batch", "batch_created", "file", "status", "buyer", "po_number", "lines", "total_qty", "entered_as", "entered_ok", "erp_ref", "entered_at", "note"]
+        w = csv.DictWriter(buf, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+        return "\ufeff" + buf.getvalue()           # BOM: Excel opens it with the right characters
+
+    def history(self):
+        """Finished batches grouped by the day and hour they were created: [{day, hours:[{hour, batches:[...]}]}], newest first."""
+        days = {}
+        for b in self.batch_list():
+            if b["status"] in ("queued",) or b["status"] in ACTIVE_BATCH:
+                continue
+            t = dt.datetime.fromtimestamp(b["created"])
+            d = days.setdefault(t.strftime("%Y-%m-%d"), {})
+            d.setdefault(t.strftime("%H:00"), []).append(b)
+        return [{"day": day, "hours": [{"hour": h, "batches": bs} for h, bs in sorted(hs.items(), reverse=True)]}
+                for day, hs in sorted(days.items(), reverse=True)]
+
+    def batches_cancel_waiting(self):
+        """Cancel every batch that is waiting in the queue (not the one that is running or paused)."""
+        n = 0
+        for b in self.db.all("SELECT id FROM batches WHERE status='queued'"):
+            try:
+                self.batch_cancel(b["id"])
+                n += 1
+            except ValueError:
+                pass
+        return n
+
+    def batch_archive(self, bid):
+        """Move the PDFs of a finished batch from queue/<id> to archive/<id> (records stay in the history)."""
+        b = self._batch(bid)
+        if b["status"] not in ("completed", "cancelled"):
+            raise ValueError("only a finished or cancelled batch can be archived")
+        dest = paths.ARCHIVE / bid
+        dest.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for f in self.db.all("SELECT id, path FROM files WHERE batch_id=?", (bid,)):
+            src = Path(f["path"])
+            if src.exists() and src.parent != dest:
+                target = dest / src.name
+                k = 2
+                while target.exists():
+                    target = dest / f"{src.stem}_{k}{src.suffix}"
+                    k += 1
+                shutil.move(str(src), str(target))
+                self.db.update("files", f["id"], path=str(target))
+                n += 1
+        try:
+            (paths.QUEUE / bid).rmdir()
+        except OSError:
+            pass
+        self.db.event("info", f"batch {bid} archived ({n} PDF(s) moved to archive)")
+        return n
+
+    def batches_archive_finished(self):
+        n = 0
+        for b in self.db.all("SELECT id FROM batches WHERE status IN ('completed','cancelled')"):
+            if (paths.QUEUE / b["id"]).exists():
+                self.batch_archive(b["id"])
+                n += 1
+        return n
+
+    # ------------------------------------------------------------------ views for the GUI
+    def batch_list(self, limit=None):
+        """Batches with their file counts. Order: the active one, waiting ones (oldest first), then finished ones (newest first)."""
+        per = {}
+        for r in self.db.all("SELECT batch_id, status, COUNT(*) n FROM files GROUP BY batch_id, status"):
+            per.setdefault(r["batch_id"], {})[r["status"]] = r["n"]
+        out = []
+        for b in self.db.all("SELECT * FROM batches ORDER BY created DESC"):
+            c = per.get(b["id"], {})
+            b["counts"] = c
+            b["total"] = sum(v for k, v in c.items() if k not in ("duplicate_file", "skipped"))
+            b["done"] = c.get("entered", 0) + c.get("rehearsed", 0)
+            b["practised"] = c.get("rehearsed", 0)
+            b["needs_you"] = c.get("needs_review", 0) + c.get("needs_format", 0) + c.get("failed", 0)
+            out.append(b)
+        rank = {"running": 0, "paused": 0, "stopped": 0, "queued": 1}
+        waiting = sorted([b for b in out if b["status"] == "queued"], key=lambda b: b["created"])
+        act = [b for b in out if b["status"] in ACTIVE_BATCH]
+        rest = [b for b in out if b["status"] not in ACTIVE_BATCH and b["status"] != "queued"]
+        res = act + waiting + rest
+        return res[:limit] if limit else res
+
+    def status(self):
+        act = self.active_batch()
+        scope = act["id"] if act else None
+        where, args = ("WHERE batch_id=?", (scope,)) if scope else ("WHERE 0", ())
+        counts = {r["status"]: r["n"] for r in self.db.all(f"SELECT status, COUNT(*) n FROM files {where} GROUP BY status", args)}
+        groups = {}
+        for r in self.db.all("SELECT format_id, cluster_id, source_type, buyer, status, COUNT(*) n FROM files " + where +
+                             " GROUP BY format_id, cluster_id, source_type, buyer, status", args):
+            if r["status"] in ("duplicate_file", "skipped"):
+                continue
+            if r["format_id"]:
+                key, label = "f:" + r["format_id"], r["buyer"] or r["format_id"]
+            elif r["cluster_id"]:
+                key, label = f"c:{r['cluster_id']}", f"New format #{r['cluster_id']} (not approved yet)"
+            else:
+                key, label = "u", "Not read yet"
+            g = groups.setdefault(key, {"key": key, "label": label, "source": r["source_type"], "n": 0, "done": 0, "new": r["format_id"] is None})
+            g["n"] += r["n"]
+            g["done"] += r["n"] if r["status"] in ("entered", "rehearsed") else 0
+        total = sum(v for k, v in counts.items() if k not in ("duplicate_file", "skipped"))
+        done = counts.get("entered", 0) + counts.get("rehearsed", 0)
+        allc = self.db.counts_by_status()
+        pc = {r["status"]: r["n"] for r in self.db.all("SELECT status, COUNT(*) n FROM proposals GROUP BY status")}
+        return {
+            "run_state": self.run_state(), "active_batch": scope, "rehearsal": self.rehearsal(), "adapter": settings.load()["entry"]["adapter"],
+            "batches": self.batch_list(40),
+            "counts": counts, "total": total, "done": done, "entered": counts.get("entered", 0),
+            "formats": sorted(groups.values(), key=lambda g: -g["n"]),
+            "needs": {"approve": pc.get("awaiting_approval", 0), "paste": pc.get("needs_paste", 0), "review": allc.get("needs_review", 0),
+                      "failed": allc.get("failed", 0), "waiting_claude": pc.get("waiting", 0) + pc.get("running", 0)},
+            "claude": claude_cli.usage_summary(self.db), "last_error": self.last_error, "current": self.current,
+            "inbox": str(paths.INBOX), "queue": str(paths.QUEUE), "version": updater.version(),
+        }

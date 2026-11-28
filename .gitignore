@@ -1,0 +1,24 @@
+# Everything that belongs to one company or one PC is ignored: this repository can be public.
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+inbox/
+queue/
+archive/
+exports/
+data/
+site/
+formats/
+*.db
+*.db-wal
+*.db-shm
+*.pdf
+*.log
+*.bak
+*.part
+*.damaged
+recordings/

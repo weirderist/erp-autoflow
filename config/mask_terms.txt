@@ -1,0 +1,2 @@
+# One term per line. Every occurrence is replaced by [X] before text is sent to Claude (company names, people, addresses).
+# Digits are always masked. Lines starting with # are ignored.

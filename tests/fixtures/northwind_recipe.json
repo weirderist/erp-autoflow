@@ -1,0 +1,36 @@
+{
+  "buyer": "Northwind Garments",
+  "labels": [
+    {"t": "Northwind Garments Pvt Ltd", "x": 0.067, "y": 0.05, "page": "first", "identity": true},
+    {"t": "ORDER CONFIRMATION", "x": 0.64, "y": 0.05, "page": "first", "identity": true},
+    {"t": "Order Number", "x": 0.067, "y": 0.115, "page": "first"},
+    {"t": "Order Date", "x": 0.42, "y": 0.115, "page": "first"},
+    {"t": "Delivery", "x": 0.72, "y": 0.115, "page": "first"},
+    {"t": "Payment Terms", "x": 0.067, "y": 0.175, "page": "first"},
+    {"t": "Deliver To", "x": 0.42, "y": 0.175, "page": "first"},
+    {"t": "Item Code", "x": 0.067, "y": 0.258, "page": "first"},
+    {"t": "Item Description", "x": 0.168, "y": 0.258, "page": "first"},
+    {"t": "Shade", "x": 0.387, "y": 0.258, "page": "first"},
+    {"t": "Total Pcs", "x": 0.765, "y": 0.258, "page": "first"},
+    {"t": "Rate", "x": 0.85, "y": 0.258, "page": "first"}
+  ],
+  "fields": {
+    "po_number": {"label": "Order Number", "where": "below", "pattern": "([A-Z]{2}/\\d+/\\d+)"},
+    "po_date": {"label": "Order Date", "where": "below", "type": "date", "date_formats": ["%d-%b-%Y"]},
+    "ship_date": {"label": "Delivery", "where": "below", "type": "date", "date_formats": ["%d-%b-%Y"]},
+    "terms": {"label": "Payment Terms", "where": "below"},
+    "ship_to": {"label": "Deliver To", "where": "below", "lines": 2}
+  },
+  "table": {
+    "header_anchor": ["Item Code", "Shade"],
+    "columns": {"style": [0.05, 0.16], "description": [0.16, 0.37], "colour": [0.37, 0.49], "qty": [0.76, 0.84],
+                "unit_price": [0.84, 0.91], "line_total": [0.91, 1.0]},
+    "size_range": [0.49, 0.76],
+    "key_column": "style",
+    "row_start_pattern": "^[A-Z]{2}-\\d+$",
+    "stop_labels": ["Grand Total"]
+  },
+  "totals": {
+    "total_qty": {"label": "Grand Total", "where": "right", "page": "last", "pattern": "^\\s*(\\d[\\d,]*)", "type": "number"}
+  }
+}

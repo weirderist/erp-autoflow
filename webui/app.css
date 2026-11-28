@@ -1,0 +1,49 @@
+/* app.css - layout of the application window (sidebar, page bar, tiles, settings form, history). Colours only from theme.css variables. */
+.shell { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+.side { background: var(--card); border-right: 1px solid var(--line); display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 18px 18px 14px; font-size: 17px; font-weight: 600; letter-spacing: .2px; }
+.logo { width: 26px; height: 26px; border-radius: 7px; background: var(--fill); position: relative; flex: none; }
+.logo::before, .logo::after { content: ""; position: absolute; left: 50%; top: 50%; width: 16px; height: 2px; background: var(--card); transform: translate(-50%, -50%) rotate(45deg); }
+.logo::after { transform: translate(-50%, -50%) rotate(-45deg); }
+#tabs { display: flex; flex-direction: column; gap: 2px; padding: 4px 10px; overflow-y: auto; flex: 1; }
+#tabs .grp { font-size: var(--fs-xs); color: var(--mut-2); text-transform: uppercase; letter-spacing: .08em; padding: 14px 10px 4px; }
+#tabs button { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: none; border: 0; color: var(--mut); height: 38px; padding: 0 10px; border-radius: var(--radius-s); font-size: var(--fs); cursor: pointer; }
+#tabs button:hover { background: var(--hover); color: var(--fg); }
+#tabs button.on { background: var(--sel); color: var(--fg); font-weight: 600; }
+.badge { margin-left: auto; min-width: 20px; text-align: center; background: var(--dot-warn); color: var(--bg); border-radius: 10px; font-size: var(--fs-xs); font-weight: 700; padding: 0 6px; }
+.badge:empty { display: none; }
+.ic { width: 16px; height: 16px; border: 2px solid currentColor; border-radius: 4px; flex: none; opacity: .85; position: relative; }
+.ic-home { border-radius: 3px 3px 2px 2px; } .ic-check { border-radius: 50%; } .ic-clock { border-radius: 50%; }
+.ic-grid { background: repeating-linear-gradient(90deg, currentColor 0 2px, transparent 2px 6px); border-radius: 3px; }
+.ic-gear { border-radius: 50%; border-style: dotted; } .ic-list { border-width: 2px 0; border-radius: 0; } .ic-spark { transform: rotate(45deg); }
+.side-foot { padding: 14px 16px 18px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; font-size: var(--fs-sm); }
+.side-foot .pill-s { color: var(--mut); line-height: 1.3; }
+.content { min-width: 0; display: flex; flex-direction: column; }
+.pagebar { display: flex; align-items: baseline; gap: 12px; padding: 18px var(--gap) 4px; max-width: 1280px; width: 100%; margin: 0 auto; }
+.pagebar h1 { margin: 0; font-size: 22px; font-weight: 600; }
+.content main { width: 100%; padding-top: 12px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--gap); }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px var(--pad); }
+.tile .k { font-size: var(--fs-sm); color: var(--mut); }
+.tile .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .s { font-size: var(--fs-xs); color: var(--mut-2); }
+.tile.warn { border-color: var(--dot-warn); }
+.formgrid { display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 10px 16px; align-items: center; }
+.formgrid label { color: var(--mut); font-size: var(--fs-sm); }
+.formgrid input[type=text], .formgrid input[type=password], .formgrid input[type=number], .formgrid select { width: 100%; max-width: 520px; }
+.formgrid .hint { grid-column: 2; font-size: var(--fs-xs); color: var(--mut-2); margin-top: -6px; }
+.hist-day { font-size: var(--fs-sm); font-weight: 600; color: var(--mut); margin: 6px 0 -6px; text-transform: uppercase; letter-spacing: .06em; }
+.hist-hour { color: var(--mut-2); font-size: var(--fs-xs); padding: 8px 0 2px; }
+a.btn { display: inline-flex; align-items: center; height: var(--btn-h); padding: 0 14px; border: 1px solid var(--line-strong); border-radius: var(--radius-s); background: var(--card); color: var(--fg); font-size: var(--fs-sm); }
+a.btn:hover { background: var(--hover); text-decoration: none; }
+button.sm, a.btn.sm { height: 30px; font-size: var(--fs-xs); padding: 0 10px; }
+@media (max-width: 900px) {
+  .shell { grid-template-columns: 1fr; }
+  .side { position: static; height: auto; }
+  #tabs { flex-direction: row; flex-wrap: wrap; } #tabs .grp { display: none; } #tabs button { width: auto; }
+}
+.pill-s.livemode { color: var(--dot-bad); font-weight: 600; }
+input[type=password] { font: inherit; font-size: var(--fs-sm); height: var(--ctl-h); background: var(--bg); color: var(--fg); border: 1px solid var(--line-strong); border-radius: var(--radius-s); padding: 0 8px; max-width: 100%; }
+.formgrid input[type=checkbox] { justify-self: start; width: 18px; height: 18px; }
+.side-foot .pill-s { white-space: normal; border-radius: var(--radius-s); padding: 4px 9px; }
+.side-foot .pill { align-self: flex-start; }

@@ -1,0 +1,115 @@
+"""Adapter contract and the read-back comparison.
+
+The comparison is the last line of defence: after Save the record is read back from the ERP and compared with what was typed.
+Any difference means a wrong record may exist in the ERP, so the run stops and a person looks.
+"""
+import datetime as dt
+import re
+from dataclasses import dataclass, field
+
+
+class ERPError(Exception):
+    pass
+
+
+class StructuralError(ERPError):
+    """The ERP page is not what the config expects (selector missing, login failed, layout changed): stop, do not guess."""
+
+
+class OrderNotFound(ERPError):
+    """This ONE file cannot be entered (e.g. the ERP has no such order): the file goes to a person, the batch carries on."""
+    file_only = True
+
+
+class Stopped(ERPError):
+    """Emergency stop pressed AFTER some lines of the order were already saved in the ERP: the order is only partly entered."""
+    committed = True
+
+
+class Aborted(ERPError):
+    """Emergency stop pressed before Save: nothing was saved."""
+
+
+@dataclass
+class EntryResult:
+    ok: bool
+    rehearsal: bool
+    committed: bool                 # True once the Save click happened
+    erp_ref: str | None = None
+    readback: dict = field(default_factory=dict)
+    mismatches: list = field(default_factory=list)
+    screenshot: str | None = None
+    message: str = ""
+
+
+class Adapter:
+    name = "base"
+
+    def start(self):
+        pass
+
+    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None):
+        """hook(state, line_no) is called with "intent" just BEFORE each Save click and "saved" once that line is finished;
+        skip_lines = line numbers (1-based) that are already saved and must not be typed again."""
+        raise NotImplementedError
+
+    def peek(self, values):
+        """The lines the ERP already holds for this order (same shape as the read-back), or None when that cannot be read."""
+        return None
+
+    def reachable(self):
+        """False when the ERP cannot be reached on the network (checked before every order)."""
+        return True
+
+    def close(self):
+        pass
+
+
+# ------------------------------------------------------------------ comparison
+_DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y", "%d-%b-%Y", "%d %b %Y", "%d.%m.%Y", "%Y/%m/%d")
+
+
+def _canon(v):
+    """Canonical form for comparing a typed value with a read-back string."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, (int, float)):
+        return f"{float(v):.6g}"
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    if re.fullmatch(r"[\d,]*\.?\d+", s.replace(" ", "")) and any(c.isdigit() for c in s):
+        try:
+            return f"{float(s.replace(',', '')):.6g}"
+        except ValueError:
+            pass
+    for f in _DATE_FORMATS:
+        try:
+            return dt.datetime.strptime(s, f).date().isoformat()
+        except ValueError:
+            continue
+    return s.casefold()
+
+
+def compare_values(values, readback):
+    """values: {"header": {...}, "lines": [...]}; readback: same shape of strings. -> list of mismatch messages."""
+    bad = []
+    for k, v in values["header"].items():
+        if k in readback.get("header", {}) and _canon(v) != _canon(readback["header"][k]):
+            bad.append(f"header.{k}: typed {v!r}, ERP shows {readback['header'][k]!r}")
+    rl = readback.get("lines")
+    if rl is not None:
+        if len(rl) != len(values["lines"]):
+            bad.append(f"line count: typed {len(values['lines'])}, ERP shows {len(rl)}")
+        for i, (a, b) in enumerate(zip(values["lines"], rl)):
+            for k, v in a.items():
+                if k.startswith("_") or k == "sizes" or k not in b:
+                    continue
+                if _canon(v) != _canon(b[k]):
+                    bad.append(f"lines[{i}].{k}: typed {v!r}, ERP shows {b[k]!r}")
+            if "sizes" in b:
+                ta = {str(k): _canon(v) for k, v in (a.get("sizes") or {}).items()}
+                tb = {str(k): _canon(v) for k, v in b["sizes"].items() if _canon(v) not in ("", "0")}
+                if ta != tb:
+                    bad.append(f"lines[{i}].sizes: typed {a.get('sizes')}, ERP shows {b['sizes']}")
+    return bad

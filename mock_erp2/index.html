@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Mock ERP 2 (several screens)</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>.screen{margin:16px} .sz{display:inline-flex;flex-direction:column;margin-right:8px} .sz input{width:4rem} #modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center} #modal div{background:var(--card);padding:24px;border:1px solid var(--line)}</style></head>
+<body>
+<h1 style="margin:12px 16px">Mock ERP 2 <span class="mut small">several screens, like the real one is reported to be</span></h1>
+<div id="home" class="screen"><button id="btn-style">STYLE</button> <button id="btn-ship">SHIPMENT INFO</button></div>
+<div id="list-style" class="screen" hidden><h2>Style</h2><button id="btn-list-style">LIST</button></div>
+<div id="list-ship" class="screen" hidden><h2>Shipment</h2><button id="btn-list-ship">LIST</button></div>
+<div id="orders" class="screen" hidden><h2 id="orders-t"></h2><table><thead><tr><th>Order</th><th></th></tr></thead><tbody id="orders-body"></tbody></table></div>
+<div id="style-form" class="screen" hidden><h2>Add Style Entry</h2><div>Order <b id="f-order"></b></div>
+  <label>Style <input id="style"></label>
+  <table id="colours"><tr><td>Colour</td><td><input class="colour"></td></tr></table>
+  <div id="sizes"></div><p><button id="save-style">Save</button></p></div>
+<div id="ship-form" class="screen" hidden><h2>Add Shipment Entry</h2><div>Order <b id="s-order"></b></div>
+  <label>Ship date <input id="ship_date"></label> <label>Qty <input id="ship_qty"></label><p><button id="save-ship">Save</button></p></div>
+<div id="view" class="screen" hidden><h2>Saved styles for <span id="v-order"></span></h2><table id="saved"><thead><tr><th>Style</th><th>Colour</th><th>Qty</th><th>Sizes</th></tr></thead><tbody></tbody></table></div>
+<div id="modal" hidden><div><p>Data Loaded SuccessFully</p><button id="ok">OK</button></div></div>
+<script>
+const $ = s => document.querySelector(s), SIZES = ["XS","S","M","L","XL","28","30","32","34","36"];
+let mode = "", order = null, committed = {};
+const show = id => { for (const e of document.querySelectorAll(".screen")) e.hidden = e.id !== id; };
+async function api(p, o) { const r = await fetch("/mock-erp2/api/" + p, o); return r.json(); }
+$("#btn-style").onclick = () => show("list-style"); $("#btn-ship").onclick = () => show("list-ship");
+async function list(m) {
+  mode = m; const orders = await api("orders"); $("#orders-t").textContent = m === "style" ? "Orders: style" : "Orders: shipment";
+  $("#orders-body").replaceChildren(...orders.map(o => { const tr = document.createElement("tr");
+    tr.innerHTML = "<td></td><td></td>"; tr.children[0].textContent = o.no;
+    const b = document.createElement("button"); b.textContent = m === "style" ? "StyleAdd" : "ShipAdd"; b.onclick = () => open(o);
+    tr.children[1].append(b);
+    if (m === "style") { const v = document.createElement("button"); v.textContent = "View"; v.onclick = () => viewRec(o); tr.children[1].append(" ", v); }
+    return tr; }));
+  show("orders");
+}
+$("#btn-list-style").onclick = () => list("style"); $("#btn-list-ship").onclick = () => list("ship");
+function open(o) {
+  order = o; committed = {};
+  if (mode === "style") {
+    $("#f-order").textContent = o.no; $("#style").value = ""; document.querySelector(".colour").value = o.prefill ? o.no : "";
+    $("#sizes").replaceChildren(...SIZES.slice(0, o.sizes === 28 ? 10 : 5).filter(s => o.sizes === 28 ? /^\d/.test(s) : /^[A-Z]/.test(s)).map(s => { const d = document.createElement("div"); d.className = "sz";
+      d.innerHTML = "<label></label><input>"; d.firstChild.textContent = s; const i = d.lastChild;
+      i.addEventListener("change", () => committed[s] = i.value);        // a value counts only after the box is left (Tab)
+      return d; }));
+    show("style-form");
+  } else { $("#s-order").textContent = o.no; $("#ship_date").value = ""; $("#ship_qty").value = ""; show("ship-form"); }
+}
+function done() { $("#modal").hidden = false; }
+$("#ok").onclick = () => { $("#modal").hidden = true; list(mode); };
+$("#save-style").onclick = async () => {
+  const sizes = {}; for (const [k, v] of Object.entries(committed)) if (v !== "") sizes[k] = Number(v);
+  await api("save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "style", order: order.no, style: $("#style").value, colour: document.querySelector(".colour").value, sizes }) });
+  done();
+};
+$("#save-ship").onclick = async () => { await api("save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "ship", order: order.no, ship_date: $("#ship_date").value, qty: $("#ship_qty").value }) }); done(); };
+async function viewRec(o) {
+  const recs = (await api("records?order=" + encodeURIComponent(o.no))).styles; $("#v-order").textContent = o.no;
+  document.querySelector("#saved tbody").replaceChildren(...recs.map(r => { const tr = document.createElement("tr"); tr.innerHTML = "<td class=c-style></td><td class=c-colour></td><td class=c-qty></td><td class=c-sizes></td>";
+    tr.querySelector(".c-style").textContent = r.style; tr.querySelector(".c-colour").textContent = r.colour; tr.querySelector(".c-qty").textContent = Object.values(r.sizes).reduce((a, b) => a + b, 0);
+    for (const [k, v] of Object.entries(r.sizes)) { const s = document.createElement("span"); s.className = "size"; s.innerHTML = "<span class=n></span>:<span class=q></span> "; s.querySelector(".n").textContent = k; s.querySelector(".q").textContent = v; tr.querySelector(".c-sizes").append(s); }
+    return tr; }));
+  show("view");
+}
+</script></body></html>

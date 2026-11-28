@@ -1,0 +1,49 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mock ERP: purchase order</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>
+ label { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-sm); color: var(--mut); min-width: 200px; }
+ input { height: var(--ctl-h); }
+ td input { width: 100%; min-width: 70px; }
+ .size-row { display: flex; gap: 4px; margin-top: 4px; } .size-row input { width: 64px; min-width: 0; }
+ table.grid { border-collapse: collapse; width: 100%; } table.grid th, table.grid td { border-bottom: 1px solid var(--line); padding: 6px; text-align: left; vertical-align: top; }
+</style></head><body>
+<header class="topbar"><h1>Mock ERP: purchase order entry</h1><span class="mut small">a pretend ERP for rehearsal and tests only</span></header>
+<main>
+<section class="card"><h2>Header</h2>
+ <div class="row">
+  <label>Buyer <input id="buyer"></label><label>PO number <input id="po_number"></label>
+  <label>PO date (dd/mm/yyyy) <input id="po_date"></label><label>Ship date (dd/mm/yyyy) <input id="ship_date"></label>
+  <label>Terms <input id="terms"></label><label>Ship to <input id="ship_to"></label>
+ </div></section>
+<section class="card"><h2>Lines</h2>
+ <table class="grid" id="lines"><thead><tr><th>Style</th><th>Description</th><th>Colour</th><th>Qty</th><th>Unit price</th><th>Sizes</th></tr></thead><tbody></tbody></table>
+ <div class="btnrow mt-s"><button id="add-line">Add line</button></div></section>
+<div class="btnrow"><button id="save">Save</button><span id="saved-ref" class="bignum"></span><span id="error" class="err"></span></div>
+</main>
+<script>
+const $ = (s, r = document) => r.querySelector(s);
+$("#add-line").onclick = () => {
+  const tr = document.createElement("tr"); tr.className = "line";
+  tr.innerHTML = '<td><input class="f-style"></td><td><input class="f-description"></td><td><input class="f-colour"></td>' +
+    '<td><input class="f-qty"></td><td><input class="f-unit_price"></td><td class="sizes"><button class="add-size">Add size</button></td>';
+  $("#lines tbody").appendChild(tr);
+  $(".add-size", tr).onclick = () => {
+    const d = document.createElement("div"); d.className = "size-row";
+    d.innerHTML = '<input class="size-name" placeholder="size"><input class="size-qty" placeholder="qty">';
+    $(".sizes", tr).appendChild(d);
+  };
+};
+$("#save").onclick = async () => {
+  $("#error").textContent = ""; $("#saved-ref").textContent = ""; $("#saved-ref").removeAttribute("data-ref");
+  const rec = {}; for (const k of ["buyer", "po_number", "po_date", "ship_date", "terms", "ship_to"]) rec[k] = $("#" + k).value;
+  rec.lines = [...document.querySelectorAll("#lines tbody tr")].map(tr => {
+    const L = {}; for (const c of ["style", "description", "colour", "qty", "unit_price"]) L[c] = $(".f-" + c, tr).value;
+    L.sizes = [...tr.querySelectorAll(".size-row")].map(d => ({ name: $(".size-name", d).value, qty: $(".size-qty", d).value })); return L; });
+  const r = await fetch("/mock-erp/api/save", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rec) });
+  const j = await r.json();
+  if (!r.ok) { $("#error").textContent = j.error; return; }
+  $("#saved-ref").textContent = "Saved " + j.ref; $("#saved-ref").setAttribute("data-ref", j.ref);
+};
+</script></body></html>

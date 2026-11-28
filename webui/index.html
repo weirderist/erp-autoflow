@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ERP Autoflow</title>
+<link rel="icon" href="/static/app.ico">
+<link rel="stylesheet" href="/static/theme.css">
+<link rel="stylesheet" href="/static/erp.css">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand"><span class="logo" aria-hidden="true"></span><span>ERP Autoflow</span></div>
+    <nav id="tabs" aria-label="Sections">
+      <div class="grp">Work</div>
+      <button data-tab="home" class="on"><i class="ic ic-home"></i>Home</button>
+      <button data-tab="check"><i class="ic ic-check"></i>Needs you <span id="needn" class="badge"></span></button>
+      <div class="grp">Records</div>
+      <button data-tab="batches"><i class="ic ic-clock"></i>History</button>
+      <button data-tab="files"><i class="ic ic-file"></i>Files</button>
+      <button data-tab="formats"><i class="ic ic-grid"></i>Buyer formats</button>
+      <div class="grp">System</div>
+      <button data-tab="settings"><i class="ic ic-gear"></i>Settings</button>
+      <button data-tab="log"><i class="ic ic-list"></i>Activity log</button>
+      <button data-tab="claude"><i class="ic ic-spark"></i>Claude</button>
+    </nav>
+    <div class="side-foot">
+      <span class="pill" id="runpill">...</span>
+      <span class="pill-s" id="modepill"></span>
+    </div>
+  </aside>
+  <div class="content">
+    <header class="pagebar"><h1 id="pagetitle">Home</h1><span class="mut" id="sub"></span></header>
+    <main>
+      <div id="banner" class="card banner" hidden></div>
+      <section id="tab-home" class="stack"></section>
+      <section id="tab-check" class="stack" hidden></section>
+      <section id="tab-batches" class="stack" hidden></section>
+      <section id="tab-files" class="stack" hidden></section>
+      <section id="tab-formats" class="stack" hidden></section>
+      <section id="tab-settings" class="stack" hidden></section>
+      <section id="tab-log" class="stack" hidden></section>
+      <section id="tab-claude" class="stack" hidden></section>
+    </main>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

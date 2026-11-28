@@ -1,0 +1,45 @@
+{
+  "_note": "EXAMPLE configuration that drives the built-in Mock ERP page (http://127.0.0.1:<port>/mock-erp/). On site, record the real ERP form with 'playwright codegen' and replace login / open_new / entry / readback with the real steps. See the docstring at the top of erpflow/erp/dsl.py for every step type.",
+  "base_url": "http://127.0.0.1:{port}/mock-erp",
+  "login": null,
+  "open_new": [
+    { "do": "goto", "url": "{base_url}/" },
+    { "do": "wait", "selector": "#po_number" }
+  ],
+  "entry": [
+    { "do": "fill", "selector": "#buyer", "value": "{buyer}" },
+    { "do": "fill", "selector": "#po_number", "value": "{po_number}" },
+    { "do": "fill", "selector": "#po_date", "value": "{po_date|%d/%m/%Y}" },
+    { "if": "{ship_date}", "do": "fill", "selector": "#ship_date", "value": "{ship_date|%d/%m/%Y}" },
+    { "if": "{terms}", "do": "fill", "selector": "#terms", "value": "{terms}" },
+    { "if": "{ship_to}", "do": "fill", "selector": "#ship_to", "value": "{ship_to}" },
+    { "do": "for_each", "over": "lines", "steps": [
+      { "do": "click", "selector": "#add-line" },
+      { "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .f-style", "value": "{style}" },
+      { "if": "{description}", "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .f-description", "value": "{description}" },
+      { "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .f-colour", "value": "{colour}" },
+      { "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .f-qty", "value": "{qty}" },
+      { "if": "{unit_price}", "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .f-unit_price", "value": "{unit_price|.2f}" },
+      { "do": "for_each", "over": "sizes", "steps": [
+        { "do": "click", "selector": "#lines tbody tr:nth-of-type({line_no}) .add-size" },
+        { "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .size-row:nth-of-type({size_no}) .size-name", "value": "{size_name}" },
+        { "do": "fill", "selector": "#lines tbody tr:nth-of-type({line_no}) .size-row:nth-of-type({size_no}) .size-qty", "value": "{size_qty}" }
+      ] }
+    ] },
+    { "do": "click", "selector": "#save", "commit": true },
+    { "do": "wait", "selector": "#saved-ref[data-ref]" },
+    { "do": "capture", "selector": "#saved-ref", "attr": "data-ref", "as": "erp_ref" }
+  ],
+  "readback": {
+    "steps": [ { "do": "goto", "url": "{base_url}/record/{erp_ref}" } ],
+    "header": {
+      "buyer": { "selector": "#r-buyer" }, "po_number": { "selector": "#r-po_number" }, "po_date": { "selector": "#r-po_date" },
+      "ship_date": { "selector": "#r-ship_date" }, "terms": { "selector": "#r-terms" }, "ship_to": { "selector": "#r-ship_to" }
+    },
+    "lines": {
+      "row_selector": "#r-lines tbody tr",
+      "cells": { "style": ".c-style", "description": ".c-description", "colour": ".c-colour", "qty": ".c-qty", "unit_price": ".c-unit_price" },
+      "sizes": { "selector": ".c-sizes .size", "name": ".n", "qty": ".q" }
+    }
+  }
+}

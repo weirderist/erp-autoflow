@@ -1,0 +1,410 @@
+"""Playwright adapter driven by site/erp_adapter.json (or config/erp_adapter.json when there is no site file).
+
+The whole ERP form is described as a list of STEPS in that JSON file, so recording the form with `playwright codegen` and
+translating its clicks into steps is all the on-site work. Nothing in this file knows what the ERP looks like.
+
+Steps (every string value is a template, see render()):
+  {"do":"goto","url":"..."}                     {"do":"click","selector":"..."}
+  {"do":"fill","selector":"..","value":".."}    {"do":"type","selector":"..","value":"..","delay_ms":40}   (real keystrokes, for lookups)
+  {"do":"select","selector":"..","value":"..","by":"label|value"}   {"do":"check","selector":".."}   {"do":"press","key":"Enter"}
+  {"do":"wait","selector":"..","state":"visible"}   {"do":"sleep","ms":300}   {"do":"expect_text","selector":"..","contains":".."}
+  {"do":"capture","selector":"..","attr":"text|value|<html attribute>","as":"erp_ref","regex":"optional (group 1)"}
+  {"do":"for_each","over":"lines|sizes","steps":[...]}      inside "lines": {line_no}, {style}, {qty}, ...  inside "sizes": {size_no}, {size_name}, {size_qty}
+Any step may have  "if":"{field}"  (runs only when the field is non-empty)  and  "commit":true  (the Save click).
+Conditions on the PAGE:  "if_empty":"<selector>" (only when that input/cell is empty: e.g. add a colour only if the ERP left the row blank)
+                         "if_visible":"<selector>" (only when it is showing).   "optional":true  (click/wait that may legitimately not happen, e.g. a popup).
+Row scoping:  {"do":"click","selector":"text=StyleAdd","in_row":"{po_number}"}  clicks the button inside the table row that contains that text.
+Keys after typing:  {"do":"fill",...,"then_press":"Tab"}  (size boxes that take one value at a time).
+Row check:  {"do":"expect_row","text":"{po_number}"}  stops THIS file (not the batch) with "order not found" when the list has no such row.
+Native browser pop-ups (alert/confirm):  {"do":"dialog","action":"accept"}  once, before the step that opens them.
+In rehearsal mode the step marked commit is NOT executed: the form is screenshotted instead and the record is abandoned.
+Templates: {name}  {name|%d/%m/%Y}  {unit_price|.2f}  {env.ERP_USER}  {port}. A name that does not exist is an error (fail closed).
+"""
+import datetime as dt
+import json
+import os
+import re
+import socket
+import time
+from urllib.parse import urlparse
+
+from .. import paths, settings
+from .base import Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
+
+STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog"}
+_TPL = re.compile(r"\{([A-Za-z_][\w.]*)(?:\|([^}]*))?\}")
+
+
+class _Rehearsal(Exception):
+    pass
+
+
+def load_env():
+    f = paths.ROOT / ".env"
+    if f.exists():
+        for ln in f.read_text(encoding="utf-8").splitlines():
+            ln = ln.strip()
+            if ln and not ln.startswith("#") and "=" in ln:
+                k, v = ln.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def render(s, ctx, allow_missing=False):
+    if not isinstance(s, str):
+        return s
+
+    def sub(m):
+        name, spec = m.group(1), m.group(2)
+        if name.startswith("env."):
+            v = os.environ.get(name[4:])
+            if v is None:
+                if allow_missing:
+                    return ""
+                raise StructuralError(f"environment variable {name[4:]} is not set (.env)")
+            return v
+        if name not in ctx:
+            if allow_missing:
+                return ""
+            raise StructuralError(f"template uses {{{name}}} but no such value exists")
+        v = ctx[name]
+        if v is None:
+            return ""
+        if spec:
+            if spec.startswith("%") and isinstance(v, str):
+                try:
+                    return dt.date.fromisoformat(v).strftime(spec)
+                except ValueError:
+                    raise StructuralError(f"{{{name}|{spec}}}: {v!r} is not an ISO date")
+            try:
+                return format(v, spec)
+            except (ValueError, TypeError):
+                raise StructuralError(f"{{{name}|{spec}}}: cannot format {v!r}")
+        return str(v)
+
+    return _TPL.sub(sub, s)
+
+
+class PlaywrightAdapter(Adapter):
+    name = "playwright"
+
+    def __init__(self):
+        cfg = settings.load()
+        self.entry_cfg = cfg["entry"]
+        self.port = cfg["port"]
+        f = settings.resolve(self.entry_cfg["adapter_config"])
+        if not f.exists():
+            raise StructuralError(f"ERP adapter config {f} not found")
+        self.cfg = json.loads(f.read_text(encoding="utf-8"))
+        self.pw = self.ctx = self.page = None
+        self.timeout = self.entry_cfg["step_timeout_ms"]
+
+    # ------------------------------------------------------------ browser
+    def start(self):
+        load_env()
+        from playwright.sync_api import sync_playwright
+        self.pw = sync_playwright().start()
+        paths.BROWSER_PROFILE.mkdir(parents=True, exist_ok=True)
+        tried, last = [], None
+        for channel in [self.entry_cfg["browser_channel"], "msedge", "chrome", ""]:
+            if channel in tried:
+                continue
+            tried.append(channel)
+            try:
+                kw = {"channel": channel} if channel else {}
+                self.ctx = self.pw.chromium.launch_persistent_context(
+                    str(paths.BROWSER_PROFILE), headless=self.entry_cfg["headless"], viewport={"width": 1366, "height": 900}, **kw)
+                break
+            except Exception as e:      # this browser is not installed: try the next
+                last = e
+        if self.ctx is None:
+            raise StructuralError(f"no browser could be started (tried {tried}): {last}")
+        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+        self.page.set_default_timeout(self.timeout)
+        self._login()
+
+    def close(self):
+        try:
+            if self.ctx:
+                self.ctx.close()
+            if self.pw:
+                self.pw.stop()
+        except Exception:
+            pass
+        self.pw = self.ctx = self.page = None
+
+    def _base(self):
+        return {"port": self.port, "base_url": render(self.cfg.get("base_url", ""), {"port": self.port})}
+
+    def _login(self):
+        lg = self.cfg.get("login")
+        if not lg:
+            return
+        ctx = self._base()
+        self.page.goto(render(lg["url"], ctx))
+        ok_sel = lg["logged_in"]
+        try:
+            self.page.locator(ok_sel).first.wait_for(state="visible", timeout=4000)
+            return                                      # the saved browser profile is still signed in
+        except Exception:
+            pass
+        self._steps(lg.get("steps", []), dict(ctx), {"rehearsal": True, "committed": False, "abort": None, "vars": {}}, check_commit=False)
+        try:
+            self.page.locator(ok_sel).first.wait_for(state="visible", timeout=self.timeout)
+        except Exception as e:
+            raise StructuralError(f"login did not succeed (could not see {ok_sel}): {e}")
+
+    # ------------------------------------------------------------ steps
+    def _shot(self, tag, label):
+        try:
+            paths.SHOTS.mkdir(parents=True, exist_ok=True)
+            name = f"{tag}-{label}-{int(time.time())}.png"
+            self.page.screenshot(path=str(paths.SHOTS / name), full_page=True)
+            return name
+        except Exception:
+            return None
+
+    def _rows(self, text, contains=False):
+        """Table rows holding `text`: by default a CELL that equals it exactly (so order 313 never matches 00313); contains=True = substring."""
+        if contains:
+            return self.page.locator("tr", has_text=text)
+        cell = self.page.locator("td,th").filter(has_text=re.compile(r"^\s*" + re.escape(text) + r"\s*$"))
+        return self.page.locator("tr").filter(has=cell)
+
+    def _loc(self, sel, ctx, row=None, contains=False):
+        loc = self.page.locator(render(sel, ctx))
+        if row:
+            loc = self._rows(render(row, ctx), contains).locator(render(sel, ctx))
+        return loc
+
+    def _cond(self, step, ctx):
+        """False when a page condition on the step says: skip it."""
+        if "if_empty" in step:
+            loc = self._loc(step["if_empty"], ctx).first
+            try:
+                v = loc.input_value(timeout=1500)
+            except Exception:
+                v = loc.inner_text(timeout=1500)
+            if v.strip():
+                return False
+        if "if_visible" in step:
+            try:
+                self._loc(step["if_visible"], ctx).first.wait_for(state="visible", timeout=1500)
+            except Exception:
+                return False
+        return True
+
+    def _steps(self, steps, ctx, st, check_commit=True):
+        for i, step in enumerate(steps):
+            if "if" in step and not render(step["if"], ctx, allow_missing=True).strip():
+                continue
+            if st["abort"] is not None and st["abort"].is_set() and not st["committed"]:
+                raise Aborted()
+            if not self._cond(step, ctx):
+                continue
+            do = step["do"]
+            if step.get("commit") and check_commit:
+                if st["rehearsal"]:
+                    raise _Rehearsal()
+                if st.get("hook"):
+                    st["hook"]("intent", st.get("line_no") or 0)        # written to the database BEFORE the Save click: a power cut right now is detectable
+                    st.setdefault("intents", set()).add(st.get("line_no") or 0)
+                st["committed"] = True
+            try:
+                if do == "for_each":
+                    over = step["over"]
+                    src = ctx["lines"] if over == "lines" else ctx.get("sizes")
+                    items = list(src.items()) if isinstance(src, dict) else list(src or [])
+                    for n, item in enumerate(items, 1):
+                        sub = dict(ctx)
+                        if over == "lines":
+                            if n in st.get("skip", ()):
+                                continue                                  # this line is already saved in the ERP
+                            if st["abort"] is not None and st["abort"].is_set() and st["committed"]:
+                                raise Stopped(f"emergency stop: lines before line {n} are already saved in the ERP, the order is only partly entered")
+                            sub.update({k: v for k, v in item.items() if not k.startswith("_")})
+                            sub["line_no"] = n
+                            st["line_no"] = n
+                        else:
+                            sub.update({"size_name": item[0], "size_qty": item[1], "size_no": n})
+                        self._steps(step["steps"], sub, st, check_commit)
+                        if over == "lines":
+                            if st.get("hook") and n in st.get("intents", ()):
+                                st["hook"]("saved", n)                    # the whole line (Save, popup OK) went through
+                            st["line_no"] = None
+                elif do == "goto":
+                    self.page.goto(render(step["url"], {**self._base(), **ctx}))
+                elif do == "click":
+                    loc = self._loc(step["selector"], ctx, step.get("in_row"), step.get("in_row_contains", False)).first
+                    if step.get("optional"):
+                        try:
+                            loc.wait_for(state="visible", timeout=1500)
+                        except Exception:
+                            continue
+                    loc.click()
+                elif do == "fill":
+                    loc = self._loc(step["selector"], ctx, step.get("in_row"), step.get("in_row_contains", False))
+                    loc.fill(render(step["value"], ctx))
+                    if step.get("then_press"):
+                        loc.press(step["then_press"])
+                elif do == "expect_row":
+                    txt = render(step["text"], ctx)
+                    try:
+                        self._rows(txt, step.get("contains", False)).first.wait_for(state="visible", timeout=step.get("timeout_ms", 4000))
+                    except Exception:
+                        raise OrderNotFound(f"the ERP list has no row for {txt!r}")
+                elif do == "dialog":
+                    self.page.once("dialog", lambda d, a=step.get("action", "accept"): d.accept() if a == "accept" else d.dismiss())
+                elif do == "type":
+                    loc = self._loc(step["selector"], ctx)
+                    loc.fill("")
+                    loc.press_sequentially(render(step["value"], ctx), delay=step.get("delay_ms", 40))
+                elif do == "select":
+                    v = render(step["value"], ctx)
+                    loc = self._loc(step["selector"], ctx)
+                    loc.select_option(**({"value": v} if step.get("by") == "value" else {"label": v}))
+                elif do == "check":
+                    self._loc(step["selector"], ctx).check()
+                elif do == "press":
+                    self.page.keyboard.press(step["key"])
+                elif do == "wait":
+                    try:
+                        self._loc(step["selector"], ctx).first.wait_for(state=step.get("state", "visible"), **({"timeout": 1500} if step.get("optional") else {}))
+                    except Exception:
+                        if not step.get("optional"):
+                            raise
+                elif do == "sleep":
+                    self.page.wait_for_timeout(int(step["ms"]))
+                elif do == "expect_text":
+                    txt = self._loc(step["selector"], ctx).inner_text()
+                    want = render(step["contains"], ctx)
+                    if want.casefold() not in txt.casefold():
+                        raise StructuralError(f"expected {want!r} in {step['selector']}, found {txt[:80]!r}")
+                elif do == "capture":
+                    v = self._read(self._loc(step["selector"], ctx), step.get("attr", "text"))
+                    if step.get("regex"):
+                        m = re.search(step["regex"], v)
+                        if not m:
+                            raise StructuralError(f"capture {step['as']}: {v!r} does not match {step['regex']!r}")
+                        v = m.group(1) if m.re.groups else m.group(0)
+                    ctx[step["as"]] = v.strip()
+                    st["vars"][step["as"]] = v.strip()
+                else:
+                    raise StructuralError(f"unknown step type {do!r}")
+            except (Aborted, _Rehearsal, ERPError):
+                raise
+            except Exception as e:
+                raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {str(e)[:200]}")
+
+    @staticmethod
+    def _read(loc, attr):
+        if attr == "text":
+            return loc.inner_text()
+        if attr == "value":
+            return loc.input_value()
+        return loc.get_attribute(attr) or ""
+
+    # ------------------------------------------------------------ one record
+    def _readback(self, ctx):
+        rb = self.cfg.get("readback")
+        if not rb:
+            return {}
+        self._steps(rb.get("steps", []), ctx, {"rehearsal": False, "committed": True, "abort": None, "vars": {}}, check_commit=False)
+        out = {"header": {}}
+        for name, spec in rb.get("header", {}).items():
+            out["header"][name] = self._read(self._loc(spec["selector"], ctx), spec.get("attr", "text")).strip()
+        ls = rb.get("lines")
+        if ls:
+            rows = self.page.locator(ls["row_selector"])
+            out["lines"] = []
+            for i in range(rows.count()):
+                row, rec = rows.nth(i), {}
+                for col, sel in ls.get("cells", {}).items():
+                    rec[col] = row.locator(sel).first.inner_text().strip()
+                sz = ls.get("sizes")
+                if sz:
+                    rec["sizes"] = {}
+                    els = row.locator(sz["selector"])
+                    for j in range(els.count()):
+                        rec["sizes"][els.nth(j).locator(sz["name"]).inner_text().strip()] = els.nth(j).locator(sz["qty"]).inner_text().strip()
+                out["lines"].append(rec)
+        return out
+
+    def reachable(self):
+        load_env()
+        try:
+            base = render(self.cfg.get("base_url", ""), {"port": self.port}, allow_missing=True)
+        except ERPError:
+            return True
+        u = urlparse(base)
+        if not u.hostname:
+            return True
+        try:
+            socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=3).close()
+            return True
+        except OSError:
+            return False
+
+    def peek(self, values):
+        """Lines the ERP already holds for this order, read with the read-back steps. None = cannot tell."""
+        if not self.cfg.get("readback"):
+            return None
+        if self.page is None:
+            self.start()
+        ctx = dict(self._base())
+        ctx.update(values["header"])
+        ctx["lines"] = values["lines"]
+        try:
+            return self._readback(ctx)
+        except ERPError:
+            return None
+
+    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None):
+        if self.page is None:
+            self.start()
+        ctx = dict(self._base())
+        ctx.update(values["header"])
+        ctx["lines"] = values["lines"]
+        ctx["total_qty"] = sum(L.get("qty") or 0 for L in values["lines"] if isinstance(L.get("qty"), (int, float)))
+        st = {"rehearsal": rehearsal, "committed": False, "abort": abort, "vars": {}, "hook": None if rehearsal else hook,
+              "skip": set(skip_lines or ()), "line_no": None, "intents": set()}
+        try:
+            self._steps(self.cfg.get("open_new", []), ctx, st)
+            self._steps(self.cfg["entry"], ctx, st)
+            if st["hook"] and 0 in st["intents"]:
+                st["hook"]("saved", 0)                                   # a single-Save entry: the whole order
+        except _Rehearsal:
+            shot = self._shot(tag, "rehearsal")
+            self._abandon()
+            return EntryResult(ok=True, rehearsal=True, committed=False, screenshot=shot,
+                               message="rehearsal: form filled, Save not pressed")
+        except Aborted:
+            self._abandon()
+            raise
+        except Stopped as e:
+            e.screenshot = self._shot(tag, "stopped")
+            self._abandon()
+            raise
+        except ERPError as e:
+            shot = self._shot(tag, "error")
+            self._abandon() if not st["committed"] else None
+            e.screenshot = shot
+            e.committed = st["committed"]
+            raise
+        ref = st["vars"].get("erp_ref") or ctx.get("erp_ref")
+        try:
+            readback = self._readback(ctx)
+        except ERPError as e:
+            shot = self._shot(tag, "readback-error")
+            e.screenshot, e.committed = shot, True
+            raise
+        shot = self._shot(tag, "saved")
+        mism = compare_values(values, readback) if readback else ["no read-back configured: record NOT verified"]
+        return EntryResult(ok=not mism, rehearsal=False, committed=True, erp_ref=ref, readback=readback, mismatches=mism,
+                           screenshot=shot, message="saved and verified" if not mism else "READ-BACK MISMATCH")
+
+    def _abandon(self):
+        """Leave a half-filled form without saving it."""
+        try:
+            self.page.goto("about:blank")
+        except Exception:
+            pass
