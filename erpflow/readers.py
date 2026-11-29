@@ -280,11 +280,13 @@ def read_po_sheet(doc):
         prices = {p for p in b["prices"].values() if p is not None}
         L = {"_page": b["page"], "style": b.get("style"), "colour": b.get("colour", ""), "sizes": sizes, "qty": qty}
         if prices:
-            L["unit_price"] = b["prices"][next(iter(sizes))]
-            L["size_prices"] = b["prices"]
             L["line_total"] = round(sum(sizes[s] * (b["prices"][s] or 0) for s in sizes), 2)
             if len(prices) > 1:
-                warn.append(f"lines[{k}].unit_price: the price differs between sizes ({sorted(prices)})")
+                L["unit_price"] = round(L["line_total"] / qty, 4)          # weighted average; the per-size prices are shown as text
+                L["price_by_size"] = ", ".join(f"{s}: {b['prices'][s]}" for s in sizes)
+                warn.append(f"lines[{k}].unit_price: the price differs between sizes ({sorted(prices)}); per-size prices are not entered automatically yet")
+            else:
+                L["unit_price"] = b["prices"][next(iter(sizes))]
         out["lines"].append(L)
     if not blocks:
         out["table_found"] = False
