@@ -81,7 +81,11 @@ def build_request(kind, doc, existing=None, problems=None):
         f"- table.columns: x-ranges [from,to] covering each column's VALUES, non-overlapping, using these names when present: {cols}. "
         "table.header_anchor: 2-3 header words that identify the header row. table.size_range: x-range holding the size columns "
         "(omit if sizes are not columns). table.key_column: the column that is filled on every real line-item row (usually style). "
-        "table.row_start_pattern: regex that column's text must match. table.stop_labels: the first words of the totals row.",
+        "table.row_start_pattern: regex that column's text must match. table.stop_labels: the first words of the totals row. "
+        "SPECIAL CASE: if the table has ONE ROW PER SIZE (columns like size, price, quantity) and the style/colour are printed above it, "
+        "set table.mode='size_rows', table.size_column (the column holding the size), columns for size/qty/unit_price, and "
+        "table.from_header = {line field: header field name} (e.g. {\"style\": \"style_code\", \"colour\": \"colour\"}); "
+        "define those header fields in 'fields' too. Leave mode at 'items' otherwise.",
         "- totals: e.g. total_qty from the totals row (label, where, page='last', pattern, type='number').",
         "- Do not add keys that are not in the schema.",
         "",

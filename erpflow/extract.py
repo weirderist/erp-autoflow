@@ -186,7 +186,69 @@ def _nearest_size(hdr, cx):
     return name if abs(c - cx) <= tol else None
 
 
+def _table_size_rows(doc, rule, ctx, out):
+    """One row per size (size, price, quantity); the whole table is ONE line item. Style/colour come from the header fields."""
+    anchors = [_lt(a) for a in rule.header_anchor]
+    stop = [_lt(s) for s in rule.stop_labels]
+    sizes, prices, started, ended, first_page = {}, [], False, False, None
+    for pg in doc.pages:
+        hi = next((i for i, L in enumerate(pg.lines) if _line_has_all(L, anchors, ctx.fuzzy)), None)
+        if hi is None:
+            if not started:
+                continue
+            start = 0
+        else:
+            started, start = True, hi + 1
+        for line in pg.lines[start:]:
+            toks = [norm(w.t) for w in line.words]
+            if any(_starts(toks, 0, s, ctx.fuzzy) for s in stop):
+                ended = True
+                break
+            if _line_has_all(line, anchors, ctx.fuzzy):
+                continue
+            cells, _ = _assign(line, rule)
+            size = " ".join(w.t for w in cells.get(rule.size_column, [])).strip()
+            qty = parse_number(" ".join(w.t for w in cells.get("qty", [])))
+            ok = bool(size) and qty is not None and (not rule.row_start_pattern or _rx(rule.row_start_pattern, size))
+            if not ok:
+                if len(line.words) >= 3:
+                    out["ignored"].append(f"page {pg.n}: {line.text[:70]}")
+                continue
+            first_page = first_page or pg.n
+            path = "lines[0].sizes"
+            if size in sizes:
+                out["warnings"].append(f"{path}: size {size} appears twice")
+            else:
+                sizes[size] = qty
+            if "unit_price" in cells:
+                pr = parse_number(" ".join(w.t for w in cells["unit_price"]))
+                if pr is not None:
+                    prices.append(pr)
+            for col in ("qty", rule.size_column):
+                c = _min_conf(cells.get(col, []))
+                if c is not None and c < ctx.conf_min:
+                    out["low_conf"].append(f"{path}.{size}")
+        if ended:
+            break
+    out["table_found"] = started
+    if not sizes:
+        out["lines"] = []
+        return
+    line = {"_page": first_page, "sizes": sizes, "qty": sum(sizes.values())}
+    if prices:
+        if len(set(prices)) > 1:
+            out["warnings"].append(f"lines[0].unit_price: the price differs between sizes ({sorted(set(prices))})")
+        line["unit_price"] = prices[0]
+    for k, hk in rule.from_header.items():
+        line[k] = out["header"].get(hk)
+        if line[k] in (None, ""):
+            out["warnings"].append(f"lines[0].{k}: header field {hk!r} is empty")
+    out["lines"] = [line]
+
+
 def _table(doc, rule, ctx, out):
+    if rule.mode == "size_rows":
+        return _table_size_rows(doc, rule, ctx, out)
     anchors = [_lt(a) for a in rule.header_anchor]
     stop = [_lt(s) for s in rule.stop_labels]
     rows, started, hdr, ended = [], False, [], False
