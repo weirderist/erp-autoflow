@@ -635,12 +635,15 @@ class Engine:
         if not settings.load().get("builtin_readers", True):
             return 0
         n = 0
-        for f in self.db.all("SELECT * FROM files WHERE status IN ('needs_format','needs_review','ready') AND IFNULL(format_id,'')<>?",
-                             (readers.PO_SHEET_ID,)):
+        for f in self.db.all("SELECT * FROM files WHERE status IN ('needs_format','needs_review','ready')"):
             try:
-                if readers.recognises(self._load(f)):
-                    self.db.set_file(f["id"], "new", reason=None, format_id=None, cluster_id=None, extracted_json=None, problems_json=None)
-                    n += 1
+                if f["format_id"] == readers.PO_SHEET_ID:          # already read by the built-in reader: again only if that reader has been improved
+                    if (json.loads(f["extracted_json"] or "{}").get("reader") or 0) >= readers.READER_VERSION:
+                        continue
+                elif not readers.recognises(self._load(f)):
+                    continue
+                self.db.set_file(f["id"], "new", reason=None, format_id=None, cluster_id=None, extracted_json=None, problems_json=None)
+                n += 1
             except Exception:
                 continue
         return n

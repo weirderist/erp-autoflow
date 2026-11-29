@@ -21,6 +21,7 @@ from .extract import parse_date, parse_number
 from .pdfread import norm
 
 PO_SHEET_ID = "builtin-po-sheet"
+READER_VERSION = 2          # raise when the reader changes: waiting files read by an older version are read again
 
 DATE_FORMATS = ["%d-%m-%Y", "%d.%m.%Y", "%d/%m/%Y"]
 _DATE = r"\d{2}[-./]\d{2}[-./]\d{4}"
@@ -127,7 +128,8 @@ def read_po_sheet(doc):
     """-> extraction dict (same shape as extract.extract)."""
     lines = _lines(doc)
     out = {"header": {}, "raw": {}, "lines": [], "totals": {}, "warnings": [], "missing": [], "low_conf": [], "ignored": [],
-           "table_found": False, "pages": len(doc.pages), "source_type": doc.source_type, "known_sizes": []}
+           "table_found": False, "pages": len(doc.pages), "source_type": doc.source_type, "known_sizes": [],
+           "reader": READER_VERSION}
     h, raw, warn = out["header"], out["raw"], out["warnings"]
     p1 = [t for p, t in lines if p == 1]
 
