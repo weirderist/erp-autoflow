@@ -94,3 +94,17 @@ def test_quit_stops_the_program_cleanly_and_is_refused_while_running(root, monke
         assert c.post("/api/quit").json()["quitting"] is True and len(timers) == 1
         timers[0].function()                                        # what happens 0.8 s later
         assert app.state.server.should_exit is True
+
+
+def test_after_an_update_the_window_loads_the_new_screen_files(root):
+    from fastapi.testclient import TestClient
+    from erpflow.server import create_app
+    from test_engine import StubClaude, make_engine
+    pages = []
+    for boot in (1.0, 2.0):                                        # before and after a restart
+        eng = make_engine(root, StubClaude())
+        eng.boot = boot
+        with TestClient(create_app(eng, start_threads=False)) as c:
+            pages.append(c.get("/").text)
+            assert c.get(f"/static/app.js?v={int(boot * 1000)}").status_code == 200
+    assert "/static/app.js?v=1000" in pages[0] and "/static/app.js?v=2000" in pages[1] and "/static/theme.css?v=2000" in pages[1]

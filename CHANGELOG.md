@@ -1,3 +1,6 @@
+## 0.5.2
+- After an update the window loads the new screen files (it could keep showing the old ones).
+
 ## 0.5.1
 - The Restart button waits for the program to come back before it reloads the page (it showed an error page when the restart was slow).
 

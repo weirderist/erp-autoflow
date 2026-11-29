@@ -55,7 +55,7 @@ function renderTop() {
   if (!S) { p.textContent = "Not connected"; p.className = "pill"; return; }
   p.textContent = STATE[S.run_state] || S.run_state; p.className = "pill " + (S.run_state === "running" ? "running" : (S.run_state === "paused" || S.run_state === "stopped") ? "idle" : "");
   const m = $("#modepill"); m.textContent = S.rehearsal ? "Practice run: nothing is saved in the ERP" : "LIVE: records are saved in the ERP"; m.className = "pill-s " + (S.rehearsal ? "" : "livemode");
-  $("#sub").textContent = S.version ? "version " + S.version + "  ·  UPDATE WORKS!" : "";
+  $("#sub").textContent = S.version ? "version " + S.version + "  ·  UPDATE WORKS - 2" : "";
   const n = S.needs.approve + S.needs.stuck + S.needs.review + S.needs.failed;
   $("#needn").textContent = n ? "(" + n + ")" : "";
   const b = $("#banner");

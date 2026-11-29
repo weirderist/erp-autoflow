@@ -519,6 +519,9 @@ def create_app(engine=None, start_threads=True):
 
     @app.get("/")
     def index():
-        return FileResponse(paths.WEB / "index.html", headers={"Cache-Control": "no-store"})
+        # every start gets new file addresses, or the window keeps showing the screen from before an update
+        page = (paths.WEB / "index.html").read_text(encoding="utf-8")
+        page = re.sub(r'(/static/[\w.\-]+\.(?:js|css))', rf"\1?v={int(eng.boot * 1000)}", page)
+        return Response(page, media_type="text/html", headers={"Cache-Control": "no-store"})
 
     return app
