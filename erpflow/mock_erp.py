@@ -143,3 +143,105 @@ def save2(rec: dict):
 def records2(order: str = ""):
     d = _load2()
     return {"styles": [r for r in d["styles"] if r["order"] == order], "ships": [r for r in d["ships"] if r["order"] == order]}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Mock ERP 3: an order is saved in THREE steps (Post Order -> ERP number, then Style, then Shipment with the sizes), orders can be
+# searched by PO, and every step can be made to fail (chaos) to test power cuts and network drops between the steps.
+_store3 = threading.Lock()
+_chaos3 = {"mode": "", "after": 0, "n": 0}
+
+
+def _f3():
+    return paths.DATA / "mock_erp3.json"
+
+
+def _load3():
+    f = _f3()
+    return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {"orders": [], "styles": [], "ships": []}
+
+
+def _save3(d):
+    _f3().write_text(json.dumps(d), encoding="utf-8")
+
+
+@router.get("/mock-erp3/")
+def page3():
+    return FileResponse(paths.CODE_ROOT / "mock_erp3" / "index.html")
+
+
+@router.post("/mock-erp3/api/chaos")
+def chaos3(c: dict):
+    _chaos3.update(mode=c.get("mode", ""), after=int(c.get("after", 0)), n=0)
+    return {"ok": True}
+
+
+def _chaos_gate3():
+    """None = go ahead; otherwise (response, saved_anyway). Counts every Post/Save call."""
+    from fastapi.responses import PlainTextResponse
+    _chaos3["n"] += 1
+    if _chaos3["mode"] and _chaos3["n"] > _chaos3["after"]:
+        if _chaos3["mode"] == "drop_before":
+            return PlainTextResponse("network down", status_code=503), False
+        return PlainTextResponse("connection lost", status_code=503), True
+    return None, False
+
+
+@router.get("/mock-erp3/api/orders")
+def orders3(q: str = ""):
+    return [o for o in _load3()["orders"] if q and (q.lower() in o["po"].lower() or q.lower() == o["ref"].lower())]
+
+
+@router.post("/mock-erp3/api/post")
+def post3(o: dict):
+    with _store3:
+        bad, saved = _chaos_gate3()
+        if bad is not None and not saved:
+            return bad
+        d = _load3()
+        ref = f"ASH-{len(d['orders']) + 1:04d}"
+        d["orders"].append({"ref": ref, "po": o["po"], "buyer": o.get("buyer", "")}); _save3(d)
+        if bad is not None:
+            return bad
+    return {"ref": ref}
+
+
+@router.post("/mock-erp3/api/seed")
+def seed3(o: dict):
+    """Tests: put an order (and optionally styles / shipments) into the ERP as if it had been entered earlier."""
+    with _store3:
+        d = _load3()
+        ref = o.get("ref") or f"ASH-{len(d['orders']) + 1:04d}"
+        d["orders"].append({"ref": ref, "po": o["po"], "buyer": o.get("buyer", "")})
+        d["styles"] += [{"ref": ref, **s} for s in o.get("styles", [])]
+        d["ships"] += [{"ref": ref, **s} for s in o.get("ships", [])]
+        _save3(d)
+    return {"ref": ref}
+
+
+@router.post("/mock-erp3/api/save")
+def save3(rec: dict):
+    with _store3:
+        bad, saved = _chaos_gate3()
+        if bad is not None and not saved:
+            return bad
+        d = _load3()
+        d["styles" if rec["kind"] == "style" else "ships"].append({k: v for k, v in rec.items() if k != "kind"}); _save3(d)
+        if bad is not None:
+            return bad
+    return {"ok": True}
+
+
+@router.get("/mock-erp3/api/records")
+def records3(ref: str = ""):
+    d = _load3()
+    out = []
+    for s in d["styles"]:
+        if s["ref"] != ref:
+            continue
+        sizes = {}
+        for sh in d["ships"]:
+            if sh["ref"] == ref and sh["style"] == s["style"]:
+                sizes.update(sh["sizes"])
+        out.append({"style": s["style"], "colour": s.get("colour", ""), "sizes": sizes})
+    return {"styles": out}

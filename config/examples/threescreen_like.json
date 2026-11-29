@@ -1,0 +1,73 @@
+{
+  "_note": "EXAMPLE for an ERP that saves an order in three steps: Post Order (creates the ERP's own order number), then Style, then Shipment (the sizes). Drives the built-in Mock ERP 3 (/mock-erp3/). On site copy it to site/erp_adapter.json (never committed) and replace every selector with what the recordings show. Rules: the 'post' stage must capture order_ref; every stage ends with its Save click marked commit; find_order only looks.",
+  "base_url": "http://127.0.0.1:{port}/mock-erp3",
+  "login": null,
+  "find_order": [
+    { "do": "goto", "url": "{base_url}/" },
+    { "do": "click", "selector": "#btn-orders" },
+    { "do": "fill", "selector": "#search", "value": "{po_number}" },
+    { "do": "click", "selector": "#find" },
+    { "do": "wait", "selector": "#searched" },
+    { "do": "capture", "as": "order_ref", "selector": ".order-row .o-no", "optional": true, "timeout_ms": 1500 }
+  ],
+  "open_new": [
+    { "do": "goto", "url": "{base_url}/" },
+    { "do": "click", "selector": "#btn-new" }
+  ],
+  "open_existing": [
+    { "do": "goto", "url": "{base_url}/" }
+  ],
+  "entry": [
+    { "do": "stage", "name": "post", "steps": [
+      { "do": "fill", "selector": "#po", "value": "{po_number}" },
+      { "do": "fill", "selector": "#buyer", "value": "{buyer}" },
+      { "do": "click", "selector": "#post", "commit": true },
+      { "do": "wait", "selector": "#posted" },
+      { "do": "capture", "as": "order_ref", "selector": "#new-ref" }
+    ] },
+    { "do": "for_each", "over": "lines", "steps": [
+      { "do": "stage", "name": "style", "steps": [
+        { "do": "goto", "url": "{base_url}/" },
+        { "do": "click", "selector": "#btn-orders" },
+        { "do": "fill", "selector": "#search", "value": "{order_ref}" },
+        { "do": "click", "selector": "#find" },
+        { "do": "click", "selector": "text=StyleAdd", "in_row": "{order_ref}" },
+        { "do": "fill", "selector": "#style", "value": "{style}" },
+        { "do": "fill", "selector": "#colour", "value": "{colour}" },
+        { "do": "click", "selector": "#save-style", "commit": true },
+        { "do": "wait", "selector": "#modal" },
+        { "do": "click", "selector": "#ok" }
+      ] },
+      { "do": "stage", "name": "shipment", "steps": [
+        { "do": "goto", "url": "{base_url}/" },
+        { "do": "click", "selector": "#btn-orders" },
+        { "do": "fill", "selector": "#search", "value": "{order_ref}" },
+        { "do": "click", "selector": "#find" },
+        { "do": "click", "selector": "text=ShipAdd", "in_row": "{order_ref}" },
+        { "do": "fill", "selector": "#ship-style", "value": "{style}" },
+        { "do": "for_each", "over": "sizes", "steps": [
+          { "do": "fill", "selector": ".sz:has(label:text-is(\"{size_name}\")) input", "value": "{size_qty}", "then_press": "Tab" }
+        ] },
+        { "do": "click", "selector": "#save-ship", "commit": true },
+        { "do": "wait", "selector": "#modal" },
+        { "do": "click", "selector": "#ok" }
+      ] }
+    ] }
+  ],
+  "readback": {
+    "steps": [
+      { "do": "goto", "url": "{base_url}/" },
+      { "do": "click", "selector": "#btn-orders" },
+      { "do": "fill", "selector": "#search", "value": "{order_ref}" },
+      { "do": "click", "selector": "#find" },
+      { "do": "click", "selector": "text=View", "in_row": "{order_ref}" },
+      { "do": "wait", "selector": "#saved" }
+    ],
+    "header": { "po_number": { "selector": "#v-po" } },
+    "lines": {
+      "row_selector": "#saved tbody tr",
+      "cells": { "style": ".c-style", "colour": ".c-colour" },
+      "sizes": { "selector": ".c-sizes .size", "name": ".n", "qty": ".q" }
+    }
+  }
+}

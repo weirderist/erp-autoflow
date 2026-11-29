@@ -66,6 +66,13 @@ def _safe_move(src, dest):
     raise _CopiedButNotRemoved(str(src))
 
 
+def _stage_tokens(state):
+    """'style=saved;shipment=intent' -> {'style': 'saved', 'shipment': 'intent'}; the plain states 'saved' / 'intent' have no stages."""
+    if not state or state in ("saved", "intent"):
+        return {}
+    return dict(t.split("=", 1) for t in state.split(";") if "=" in t)
+
+
 def _same_line(line, erp_row):
     """Does this ERP row show this typed line? Only the columns that are read back can be compared; with none in common the answer is NO."""
     common = [k for k in line if not k.startswith("_") and k != "sizes" and k in erp_row]
@@ -646,7 +653,11 @@ class Engine:
             self.db.set_file(fid, "ready", reason=None, extracted_json=json.dumps(ex), problems_json=json.dumps(probs), edited=int(edited))
             if fid in self._hold_ids():
                 self._hold_set(self._hold_ids() - {fid})             # a person has checked this order against the ERP
-            self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=0", (fid,))   # whole-order Save: the person looked in the ERP and chose to enter it again
+            self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=0 AND state IN ('intent','saved')", (fid,))   # whole-order Save: the person looked in the ERP and chose to enter it again
+            pend = self.db.kv_get(f"adopt_pending:{fid}")
+            if pend:                                              # "this PO is already in the ERP": the person chose to continue that order
+                self.db.kv_set(f"adopt_ok:{fid}", pend)
+                self.db.kv_set(f"adopt_pending:{fid}", None)
             self._learn(fid)
             if f["format_id"]:
                 st = self._stats(f["format_id"])
@@ -682,18 +693,37 @@ class Engine:
         return {r["line_no"]: r["state"] for r in self.db.all("SELECT line_no, state FROM line_commits WHERE file_id=?", (fid,))}
 
     def _line_hook(self, fid):
-        def hook(state, n):
+        def put(n, state):
             self.db.run("INSERT INTO line_commits(file_id, line_no, state, ts) VALUES(?,?,?,?) "
                         "ON CONFLICT(file_id, line_no) DO UPDATE SET state=excluded.state, ts=excluded.ts", (fid, n, state, time.time()))
+
+        def hook(state, n, stage=None, info=None):
+            if state == "ref":                                    # the ERP's own order number, written down the moment it is read
+                self.db.kv_set(f"order_ref:{fid}", info)
+                return
+            if stage:                                             # one step of a multi-step save: "style=saved;shipment=intent"
+                cur = self._line_state(fid).get(n)
+                toks = _stage_tokens(cur)
+                if cur == "saved":
+                    return
+                toks[stage] = state
+                put(n, ";".join(f"{k}={v}" for k, v in toks.items()))
+            else:
+                put(n, state)
         return hook
 
     def _saved_note(self, fid, total):
         st = self._line_state(fid)
         saved = sorted(n for n, v in st.items() if v == "saved" and n)
-        unsure = sorted(n for n, v in st.items() if v == "intent" and n)
-        if not saved and not unsure:
+        unsure = sorted(n for n, v in st.items() if (v == "intent" or "intent" in _stage_tokens(v).values()) and n)
+        part = sorted(n for n, v in st.items() if n and _stage_tokens(v) and n not in unsure)
+        post = _stage_tokens(st.get(0)).get("post")
+        extra = (" The order itself was " + ("created" if post == "saved" else "possibly created") + " in the ERP.") if post else ""
+        if not saved and not unsure and not part and not post:
             return ""
-        t = f"{len(saved)} of {total} line(s) were saved in the ERP before this stopped"
+        t = f"{len(saved)} of {total} line(s) were saved in the ERP before this stopped" + extra
+        if part:
+            t += f"; line(s) {', '.join(map(str, part))} are partly saved"
         if unsure:
             t += f"; line(s) {', '.join(map(str, unsure))} may or may not have been saved"
         return t + ". "
@@ -742,6 +772,77 @@ class Engine:
                 else:
                     self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=?", (fid, n))
         return {n for n, v in self._line_state(fid).items() if v == "saved" and n}, None
+
+    def _resolve_staged(self, row, values, rehearsal):
+        """For an ERP that saves an order in steps (Post Order, then Style, then Shipment per line). Looks the purchase order up in the ERP
+        FIRST. Returns (skip_lines, known, skip_stages, problem):
+          not in the ERP            -> everything is typed from the start (practice stops at Post Order);
+          in the ERP, ours          -> typing carries on from the first step that is not there (the order is never posted twice);
+          in the ERP, not ours      -> a person decides (Skip, or continue that order);
+          practice on an existing order -> the Post Order step is skipped, so Style and Shipment can be practised."""
+        fid = row["id"]
+        ad = self.adapter
+        st = self._line_state(fid)
+        ref = self.db.kv_get(f"order_ref:{fid}")
+        ours = bool(st) or bool(ref)
+        look = ad.find_order(values)
+        if look is None:
+            if rehearsal:
+                return set(), {}, set(), None
+            return set(), {}, set(), ("the ERP could not be asked whether this purchase order already exists" +
+                                      (", and an earlier attempt may have created it" if ours else "") +
+                                      (f" ({ad.last_find_error[:600]})" if getattr(ad, "last_find_error", "") else "") +
+                                      ": check the ERP, then approve to try again")
+        if not look["found"]:
+            if rehearsal:
+                return set(), {}, set(), None
+            if _stage_tokens(st.get(0)).get("post") == "saved":
+                return set(), {}, set(), ("the program wrote down that this order was created in the ERP, but searching the ERP does not find it. "
+                                          "Look in the ERP; if it is really not there, delete this file's notes by using Skip and drop the PDF in again")
+            self.db.run("DELETE FROM line_commits WHERE file_id=?", (fid,))            # nothing of it exists: any 'intent' was a Save that never arrived
+            self.db.kv_set(f"order_ref:{fid}", None)
+            return set(), {}, set(), None
+        eref = look["order_ref"]
+        if not rehearsal and not ours and self.db.kv_get(f"adopt_ok:{fid}") != eref:
+            self.db.kv_set(f"adopt_pending:{fid}", eref)
+            return set(), {}, set(), (f"this purchase order is ALREADY in the ERP as {eref}, but this program did not enter it. Look at it in the ERP. "
+                                      "Skip this file, or approve it to continue that order with the lines and sizes that are missing")
+        known = {"order_ref": eref}
+        if not rehearsal:
+            self._line_hook(fid)("saved", 0, "post")
+            self.db.kv_set(f"order_ref:{fid}", eref)
+        try:
+            seen = ad.peek(values, known)
+        except Exception:
+            seen = None
+        if seen is None or "lines" not in seen:
+            if rehearsal:
+                return set(), known, {(0, "post")}, None
+            return set(), known, set(), ("the order exists in the ERP but its lines could not be read: check it, then approve to continue")
+        rows = list(seen["lines"])
+        skip_lines, skip_stages = set(), {(0, "post")}
+        for n, line in enumerate(values["lines"], 1):
+            idx = next((i for i, e in enumerate(rows) if _same_line(line, e)), None)
+            if idx is None:
+                if not rehearsal:
+                    self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=?", (fid, n))
+                continue
+            erow = rows.pop(idx)
+            want = {k: v for k, v in (line.get("sizes") or {}).items() if v not in (None, "", 0)}
+            have = erow.get("sizes")
+            if want and have is None:
+                return set(), known, set(), (f"line {n} is in the ERP but its sizes cannot be read back: check it in the ERP, then approve")
+            if want and have:
+                if compare_values({"header": {}, "lines": [{"sizes": want}]}, {"lines": [{"sizes": have}]}):
+                    return set(), known, set(), (f"line {n} is in the ERP with DIFFERENT sizes than the PDF: correct it in the ERP, then approve")
+                skip_lines.add(n)                                  # style and shipment are both there
+                if not rehearsal:
+                    self._line_hook(fid)("saved", n)
+            else:
+                skip_stages.add((n, "style"))                      # the style is there, the shipment (sizes) is not
+                if not rehearsal:
+                    self._line_hook(fid)("saved", n, "style")
+        return skip_lines, known, skip_stages, None
 
     def _adapter_sig(self):
         f = settings.resolve(settings.load()["entry"]["adapter_config"])
@@ -798,8 +899,20 @@ class Engine:
                 return True
         if not self._wait_for_erp():
             return True                                             # the file stays 'ready'; the batch is paused (or the person paused it)
-        skip = set()
-        if not rehearsal:
+        skip, known, skip_stages = set(), {}, set()
+        try:
+            if self.adapter is None:
+                self.adapter = self.adapter_factory()
+                self.adapter.start()
+        except Exception as e:
+            self.db.event("warn", f"could not start the ERP adapter: {e}", fid)
+        if getattr(self.adapter, "staged", False):
+            skip, known, skip_stages, problem = self._resolve_staged(row, values, rehearsal)
+            if problem:
+                self.db.set_file(fid, "needs_review", reason=problem)
+                self._drop_adapter()
+                return True
+        elif not rehearsal:
             skip, problem = self._resolve_progress(row, values)
             if problem:
                 self.db.set_file(fid, "needs_review", reason=problem)
@@ -822,7 +935,8 @@ class Engine:
             if self.adapter is None:
                 self.adapter = self.adapter_factory()
                 self.adapter.start()
-            res = self.adapter.enter(values, rehearsal, self.abort, f"f{fid}", skip_lines=skip, hook=None if rehearsal else self._line_hook(fid))
+            res = self.adapter.enter(values, rehearsal, self.abort, f"f{fid}", skip_lines=skip, hook=None if rehearsal else self._line_hook(fid),
+                                     skip_stages=skip_stages, known=known)
         except Aborted:
             self.db.set_file(fid, "ready", reason="emergency stop pressed before Save: nothing was saved")
             self._drop_adapter()

@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 from .. import paths, settings
 from .base import Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
 
-STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog"}
+STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage"}
 _TPL = re.compile(r"\{([A-Za-z_][\w.]*)(?:\|([^}]*))?\}")
 
 
@@ -39,9 +39,16 @@ class _Rehearsal(Exception):
     pass
 
 
+def _walk_steps(steps):
+    for st in steps or []:
+        yield st
+        yield from _walk_steps(st.get("steps"))
+
+
 def adapter_problems(cfg):
     """Mistakes in an adapter file that would make it unsafe. Used when the adapter loads and by the self-check."""
     out = []
+    stages = []
 
     def walk(steps, where, found):
         for i, st in enumerate(steps or []):
@@ -51,7 +58,11 @@ def adapter_problems(cfg):
                 if st.get("do") not in ("click", "press"):
                     out.append(f"{where} step {i + 1}: 'commit' belongs on the Save click or key press, not on a {st.get('do')!r} step")
                 found.append(1)
-            walk(st.get("steps"), f"{where}/for_each", found)
+            if st.get("do") == "stage" and not st.get("name"):
+                out.append(f"{where} step {i + 1}: a stage needs a name")
+            if st.get("do") == "stage":
+                stages.append(st.get("name"))
+            walk(st.get("steps"), f"{where}/{st.get('do')}", found)
 
     found = []
     for sec in ("open_new", "entry"):
@@ -61,6 +72,17 @@ def adapter_problems(cfg):
     if not found:
         out.append('no step is marked "commit": true. Mark the Save click: without it practice mode would press the real Save '
                    "and save a real order.")
+    if stages:
+        for need in ("find_order", "open_existing"):
+            if not cfg.get(need):
+                out.append(f'the adapter saves in stages but has no "{need}" steps (needed to continue an order that already exists)')
+        if "post" not in stages:
+            out.append('a staged adapter needs a stage named "post" (the step that creates the order)')
+    walk(cfg.get("open_existing"), "open_existing", [])
+    fo = []
+    walk(cfg.get("find_order"), "find_order", fo)
+    if fo:
+        out.append("find_order only looks: no step in it may be marked commit")
     if any(st.get("commit") for sec in ("login", "readback") for st in ((cfg.get(sec) or {}).get("steps") or [])):
         out.append("a login or read-back step is marked commit")
     return out
@@ -125,6 +147,8 @@ class PlaywrightAdapter(Adapter):
         bad = adapter_problems(self.cfg)
         if bad:
             raise StructuralError(f"ERP adapter {f.name} is not safe to run: " + "; ".join(bad))
+        self.staged = "post" in json.dumps(self.cfg.get("entry", [])) and any(
+            st.get("do") == "stage" for st in _walk_steps(self.cfg.get("entry", [])))
         self.pw = self.ctx = self.page = None
         self.timeout = self.entry_cfg["step_timeout_ms"]
 
@@ -236,8 +260,12 @@ class PlaywrightAdapter(Adapter):
                 if st["rehearsal"]:
                     raise _Rehearsal()
                 if st.get("hook"):
-                    st["hook"]("intent", st.get("line_no") or 0)        # written to the database BEFORE the Save click: a power cut right now is detectable
-                    st.setdefault("intents", set()).add(st.get("line_no") or 0)
+                    n0 = st.get("line_no") or 0
+                    st["hook"]("intent", n0, st.get("stage"))           # written to the database BEFORE the Save click: a power cut right now is detectable
+                    if st.get("stage"):
+                        st.setdefault("stage_intents", set()).add((n0, st["stage"]))
+                    else:
+                        st.setdefault("intents", set()).add(n0)
                 st["committed"] = True
             try:
                 if do == "for_each":
@@ -261,6 +289,19 @@ class PlaywrightAdapter(Adapter):
                             if st.get("hook") and n in st.get("intents", ()):
                                 st["hook"]("saved", n)                    # the whole line (Save, popup OK) went through
                             st["line_no"] = None
+                elif do == "stage":
+                    key = (st.get("line_no") or 0, step["name"])
+                    if key in st.get("skip_stages", ()):
+                        continue                                          # this stage is already saved in the ERP
+                    if st["abort"] is not None and st["abort"].is_set() and st["committed"]:
+                        raise Stopped(f"emergency stop: stage {step['name']!r} of line {key[0]} was not started; what is saved so far stays in the ERP")
+                    st["stage"] = step["name"]
+                    try:
+                        self._steps(step["steps"], ctx, st, check_commit)
+                    finally:
+                        st["stage"] = None
+                    if st.get("hook") and key in st.get("stage_intents", ()):
+                        st["hook"]("saved", key[0], step["name"])
                 elif do == "goto":
                     self.page.goto(render(step["url"], {**self._base(), **ctx}))
                 elif do == "click":
@@ -310,7 +351,13 @@ class PlaywrightAdapter(Adapter):
                     if want.casefold() not in txt.casefold():
                         raise StructuralError(f"expected {want!r} in {step['selector']}, found {txt[:80]!r}")
                 elif do == "capture":
-                    v = self._read(self._loc(step["selector"], ctx), step.get("attr", "text"))
+                    cap = self._loc(step["selector"], ctx)
+                    if step.get("optional"):                              # absent = "not there", e.g. a search that finds no order
+                        try:
+                            cap.first.wait_for(state="visible", timeout=step.get("timeout_ms", 2500))
+                        except Exception:
+                            continue
+                    v = self._read(cap.first if step.get("optional") else cap, step.get("attr", "text"))
                     if step.get("regex"):
                         m = re.search(step["regex"], v)
                         if not m:
@@ -318,6 +365,8 @@ class PlaywrightAdapter(Adapter):
                         v = m.group(1) if m.re.groups else m.group(0)
                     ctx[step["as"]] = v.strip()
                     st["vars"][step["as"]] = v.strip()
+                    if step["as"] == "order_ref" and st.get("hook") and v.strip():
+                        st["hook"]("ref", 0, None, v.strip())            # the ERP's own order number is written down at once
                 else:
                     raise StructuralError(f"unknown step type {do!r}")
             except (Aborted, _Rehearsal, ERPError):
@@ -374,7 +423,30 @@ class PlaywrightAdapter(Adapter):
         except OSError:
             return False
 
-    def peek(self, values):
+    def find_order(self, values):
+        """Looks the purchase order up in the ERP (read-only). None = the adapter has no such steps or the ERP could not be asked."""
+        self.last_find_error = ""
+        if not self.cfg.get("find_order"):
+            return None
+        if self.page is None:
+            self.start()
+        ctx = dict(self._base())
+        ctx.update(values["header"])
+        ctx["lines"] = values["lines"]
+        st = {"rehearsal": False, "committed": True, "abort": None, "vars": {}, "hook": None, "skip": set(), "line_no": None, "intents": set(),
+              "skip_stages": set(), "stage": None, "stage_intents": set()}
+        try:
+            self._steps(self.cfg["find_order"], ctx, st, check_commit=False)
+        except ERPError as e:
+            self.last_find_error = str(e)
+            return None
+        except Exception as e:
+            self.last_find_error = repr(e)
+            return None
+        ref = (st["vars"].get("order_ref") or "").strip()
+        return {"found": bool(ref), "order_ref": ref or None}
+
+    def peek(self, values, known=None):
         """Lines the ERP already holds for this order, read with the read-back steps. None = cannot tell."""
         if not self.cfg.get("readback"):
             return None
@@ -382,23 +454,29 @@ class PlaywrightAdapter(Adapter):
             self.start()
         ctx = dict(self._base())
         ctx.update(values["header"])
+        ctx.update(known or {})
         ctx["lines"] = values["lines"]
         try:
             return self._readback(ctx)
         except ERPError:
             return None
 
-    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None):
+    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
         if self.page is None:
             self.start()
+        known = dict(known or {})
         ctx = dict(self._base())
         ctx.update(values["header"])
+        ctx.update(known)
         ctx["lines"] = values["lines"]
         ctx["total_qty"] = sum(L.get("qty") or 0 for L in values["lines"] if isinstance(L.get("qty"), (int, float)))
         st = {"rehearsal": rehearsal, "committed": False, "abort": abort, "vars": {}, "hook": None if rehearsal else hook,
-              "skip": set(skip_lines or ()), "line_no": None, "intents": set()}
+              "skip": set(skip_lines or ()), "line_no": None, "intents": set(),
+              "skip_stages": set(skip_stages or ()), "stage": None, "stage_intents": set()}
+        if known.get("order_ref"):
+            st["skip_stages"].add((0, "post"))                       # the order exists already: never post it a second time
         try:
-            self._steps(self.cfg.get("open_new", []), ctx, st)
+            self._steps(self.cfg.get("open_existing" if known.get("order_ref") and self.cfg.get("open_existing") else "open_new", []), ctx, st)
             self._steps(self.cfg["entry"], ctx, st)
             if rehearsal:
                 # every step ran and none was the commit step: the Save may have been pressed. Never report this as a harmless rehearsal.
@@ -427,7 +505,8 @@ class PlaywrightAdapter(Adapter):
             e.screenshot = shot
             e.committed = st["committed"]
             raise
-        ref = st["vars"].get("erp_ref") or ctx.get("erp_ref")
+        ref = st["vars"].get("order_ref") or st["vars"].get("erp_ref") or ctx.get("order_ref") or ctx.get("erp_ref")
+        ctx["order_ref"] = ref or ctx.get("order_ref", "")
         try:
             readback = self._readback(ctx)
         except ERPError as e:

@@ -174,7 +174,7 @@ def command(cfg, schema=None):
     return [find_binary(), "-p", "--model", cfg["model"], "--effort", cfg["effort"],
             "--output-format", "json", "--json-schema", schema, "--system-prompt", SYSTEM,
             "--tools", "", "--strict-mcp-config", "--mcp-config", str(empty_mcp),
-            "--disable-slash-commands", "--no-session-persistence", "--max-turns", "5"]
+            "--disable-slash-commands", "--no-session-persistence"]
 
 
 def run_claude(db, system, prompt, kind="new", proposal_id=None):

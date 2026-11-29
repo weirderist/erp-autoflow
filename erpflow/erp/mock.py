@@ -18,7 +18,7 @@ class MockAdapter(Adapter):
         self.records = {}
         self.fail_next = None
 
-    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None):
+    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
         mode, self.fail_next = self.fail_next, None
         if mode == "structural":
             raise StructuralError("mock: selector '#po_number' not found (simulated ERP layout change)")

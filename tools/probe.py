@@ -61,7 +61,7 @@ if cl:
     out.append(f"- version: {run([cl, '--version'])}")
     out.append(f"- all copies on PATH: {run('where claude') if os.name == 'nt' else ''}".replace("\n", " | "))
     h = run([cl, "--help"])
-    for flag in ("--tools", "--strict-mcp-config", "--no-session-persistence", "--json-schema", "--effort", "--model", "--max-turns",
+    for flag in ("--tools", "--strict-mcp-config", "--no-session-persistence", "--json-schema", "--effort", "--model",
                  "--disable-slash-commands", "--output-format", "--system-prompt", "--bare", "--setting-sources", "--max-budget-usd"):
         out.append(f"  - {flag}: {'present' if flag in h else 'MISSING'}")
     out.append("- login/plan (claude auth status): " + run([cl, "auth", "status"])[:400])

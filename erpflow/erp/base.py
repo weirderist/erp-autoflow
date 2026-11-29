@@ -49,13 +49,20 @@ class Adapter:
     def start(self):
         pass
 
-    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None):
-        """hook(state, line_no) is called with "intent" just BEFORE each Save click and "saved" once that line is finished;
-        skip_lines = line numbers (1-based) that are already saved and must not be typed again."""
+    def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
+        """hook(state, line_no, stage=None, info=None) is called with "intent" just BEFORE each Save click and "saved" once that line
+        (or, for a stage, that stage) is finished, and with "ref" when the ERP's own order number is read;
+        skip_lines = line numbers (1-based) that are already saved and must not be typed again;
+        skip_stages = {(line_no, stage)} already saved, for ERPs that save an order in several steps (line_no 0 = the order itself);
+        known = facts about an order that already exists in the ERP, e.g. {"order_ref": "ASH-0042"}."""
         raise NotImplementedError
 
-    def peek(self, values):
+    def peek(self, values, known=None):
         """The lines the ERP already holds for this order (same shape as the read-back), or None when that cannot be read."""
+        return None
+
+    def find_order(self, values):
+        """Is this purchase order already in the ERP? {"found": bool, "order_ref": str|None}, or None when that cannot be asked."""
         return None
 
     def reachable(self):

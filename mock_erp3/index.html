@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Mock ERP 3 (Post Order, Style, Shipment)</title>
+<link rel="stylesheet" href="/static/theme.css">
+<style>.screen{margin:16px} .sz{display:inline-flex;flex-direction:column;margin-right:8px} .sz input{width:4rem} #modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center} #modal div{background:var(--card);padding:24px;border:1px solid var(--line)}</style></head>
+<body>
+<h1 style="margin:12px 16px">Mock ERP 3 <span class="mut small">an order is saved in three steps: Post Order, then Style, then Shipment (sizes)</span></h1>
+<div id="home" class="screen"><button id="btn-orders">ORDERS</button> <button id="btn-new">NEW ORDER</button></div>
+<div id="new" class="screen" hidden><h2>New order</h2><label>PO <input id="po"></label> <label>Buyer <input id="buyer"></label>
+  <p><button id="post">Post Order</button></p><p id="posted" hidden>Order created: <b id="new-ref"></b></p></div>
+<div id="orders" class="screen" hidden><h2>Orders</h2><input id="search"> <button id="find">Search</button>
+  <table><thead><tr><th>Order</th><th>PO</th><th></th></tr></thead><tbody id="orders-body"></tbody></table><p id="none" hidden>No orders found</p><p id="searched" hidden>Search done</p></div>
+<div id="style-form" class="screen" hidden><h2>Add Style</h2><div>Order <b id="f-order"></b></div>
+  <label>Style <input id="style"></label> <label>Colour <input id="colour"></label><p><button id="save-style">Save</button></p></div>
+<div id="ship-form" class="screen" hidden><h2>Add Shipment</h2><div>Order <b id="s-order"></b></div>
+  <label>Style <input id="ship-style"></label><div id="sizes"></div><p><button id="save-ship">Save</button></p></div>
+<div id="view" class="screen" hidden><h2>Order <span id="v-order"></span> (PO <span id="v-po"></span>)</h2>
+  <table id="saved"><thead><tr><th>Style</th><th>Colour</th><th>Qty</th><th>Sizes</th></tr></thead><tbody></tbody></table></div>
+<div id="modal" hidden><div><p>Data Loaded SuccessFully</p><button id="ok">OK</button></div></div>
+<script>
+const $ = s => document.querySelector(s), SIZES = ["XS","S","M","L","XL","28","30","32","34","36"];
+let cur = null, committed = {};
+const show = id => { for (const e of document.querySelectorAll(".screen")) e.hidden = e.id !== id; };
+async function api(p, o) { const r = await fetch("/mock-erp3/api/" + p, o); if (!r.ok) throw new Error(await r.text()); return r.json(); }
+const J = b => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) });
+$("#btn-new").onclick = () => show("new");
+$("#btn-orders").onclick = () => { $("#search").value = ""; show("orders"); $("#orders-body").replaceChildren(); $("#searched").hidden = true; };
+$("#post").onclick = async () => { const r = await api("post", J({ po: $("#po").value, buyer: $("#buyer").value })); $("#new-ref").textContent = r.ref; $("#posted").hidden = false; };
+$("#find").onclick = async () => {
+  const rows = await api("orders?q=" + encodeURIComponent($("#search").value)); $("#none").hidden = rows.length > 0; $("#searched").hidden = false;
+  $("#orders-body").replaceChildren(...rows.map(o => { const tr = document.createElement("tr"); tr.className = "order-row";
+    tr.innerHTML = "<td class=o-no></td><td class=o-po></td><td></td>"; tr.querySelector(".o-no").textContent = o.ref; tr.querySelector(".o-po").textContent = o.po;
+    for (const [t, f] of [["StyleAdd", openStyle], ["ShipAdd", openShip], ["View", view]]) { const b = document.createElement("button"); b.textContent = t; b.onclick = () => f(o); tr.children[2].append(b, " "); }
+    return tr; }));
+};
+function openStyle(o) { cur = o; $("#f-order").textContent = o.ref; $("#style").value = ""; $("#colour").value = ""; show("style-form"); }
+function openShip(o) {
+  cur = o; committed = {}; $("#s-order").textContent = o.ref; $("#ship-style").value = "";
+  $("#sizes").replaceChildren(...SIZES.map(s => { const d = document.createElement("div"); d.className = "sz"; d.innerHTML = "<label></label><input>"; d.firstChild.textContent = s;
+    const i = d.lastChild; i.addEventListener("change", () => committed[s] = i.value); return d; }));
+  show("ship-form");
+}
+const done = () => { $("#modal").hidden = false; };
+$("#ok").onclick = () => { $("#modal").hidden = true; show("orders"); };
+$("#save-style").onclick = async () => { await api("save", J({ kind: "style", ref: cur.ref, style: $("#style").value, colour: $("#colour").value })); done(); };
+$("#save-ship").onclick = async () => {
+  const sizes = {}; for (const [k, v] of Object.entries(committed)) if (v !== "") sizes[k] = Number(v);
+  await api("save", J({ kind: "ship", ref: cur.ref, style: $("#ship-style").value, sizes })); done();
+};
+async function view(o) {
+  const r = await api("records?ref=" + encodeURIComponent(o.ref)); $("#v-order").textContent = o.ref; $("#v-po").textContent = o.po;
+  document.querySelector("#saved tbody").replaceChildren(...r.styles.map(x => { const tr = document.createElement("tr");
+    tr.innerHTML = "<td class=c-style></td><td class=c-colour></td><td class=c-qty></td><td class=c-sizes></td>";
+    tr.querySelector(".c-style").textContent = x.style; tr.querySelector(".c-colour").textContent = x.colour;
+    tr.querySelector(".c-qty").textContent = Object.values(x.sizes).reduce((a, b) => a + b, 0);
+    for (const [k, v] of Object.entries(x.sizes)) { const s = document.createElement("span"); s.className = "size"; s.innerHTML = "<span class=n></span>:<span class=q></span> "; s.querySelector(".n").textContent = k; s.querySelector(".q").textContent = v; tr.querySelector(".c-sizes").append(s); }
+    return tr; }));
+  show("view");
+}
+</script></body></html>

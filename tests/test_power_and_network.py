@@ -124,9 +124,9 @@ def test_emergency_stop_between_lines_keeps_progress(world):
     def hook_factory(fid):
         h = base_hook(fid)
 
-        def hook(state, n):
-            h(state, n)
-            if state == "saved" and n == 2:
+        def hook(state, n, stage=None, info=None):
+            h(state, n, stage, info)
+            if state == "saved" and n == 2 and stage is None:
                 eng.batch_stop()                       # the real button: batch -> stopped AND the stop flag
         return hook
     eng._line_hook = hook_factory
