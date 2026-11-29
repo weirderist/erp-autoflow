@@ -104,3 +104,15 @@ def test_select2_tries_the_alternative_label_when_the_first_is_absent(ad):
     assert ad.page.inner_text("#select2-ddlBuyer-container") == "ACME GmbH Wien"
     with pytest.raises(OrderNotFound):
         run(ad, [{"do": "select2", "selector": "#ddlBuyer", "value": "NO SUCH", "alt": ["ALSO NO"]}])
+
+
+def test_manual_login_passes_when_already_signed_in_and_stops_when_not(root):
+    a = PlaywrightAdapter()
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch(); a.page = b.new_page(); a.page.set_default_timeout(2000)
+        a.cfg["login"] = {"url": "data:text/html,<p>Sales Management</p>", "logged_in": "text=Sales Management", "manual": True, "wait_s": 1}
+        a._login()
+        a.cfg["login"]["url"] = "data:text/html,<p>Please log in</p>"
+        with pytest.raises(StructuralError, match="not signed in"):
+            a._login()
+        b.close()

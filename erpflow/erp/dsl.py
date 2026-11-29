@@ -196,6 +196,20 @@ class PlaywrightAdapter(Adapter):
         ctx = self._base()
         self.page.goto(render(lg["url"], ctx))
         ok_sel = lg["logged_in"]
+        if lg.get("manual"):
+            # nobody's password is stored: a person signs in in the open browser window; the robot waits (up to wait_s) and carries on
+            try:
+                self.page.locator(ok_sel).first.wait_for(state="visible", timeout=3000)
+                return
+            except Exception:
+                pass
+            if getattr(self, "on_need_login", None):
+                self.on_need_login()
+            try:
+                self.page.locator(ok_sel).first.wait_for(state="visible", timeout=int(lg.get("wait_s", 300)) * 1000)
+            except Exception:
+                raise StructuralError(f"the ERP is not signed in: log in in the open browser window, then press Resume ({lg.get('wait_s', 300)} s passed)")
+            return
         try:
             self.page.locator(ok_sel).first.wait_for(state="visible", timeout=4000)
             return                                      # the saved browser profile is still signed in
@@ -555,6 +569,12 @@ class PlaywrightAdapter(Adapter):
             return None
         if self.page is None:
             self.start()
+        else:
+            try:
+                self._login()
+            except ERPError as e:
+                self.last_find_error = str(e)
+                return None
         ctx = dict(self._base())
         ctx.update(values["header"])
         ctx["lines"] = values["lines"]
@@ -589,6 +609,8 @@ class PlaywrightAdapter(Adapter):
     def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
         if self.page is None:
             self.start()
+        else:
+            self._login()                                           # signed out after the ERP's idle time? sign in again (by hand) first
         known = dict(known or {})
         ctx = dict(self._base())
         ctx.update(values["header"])
