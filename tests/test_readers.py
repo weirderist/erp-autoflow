@@ -92,7 +92,8 @@ def test_two_colour_blocks_across_pages_and_totals_cross_check():
 
 def test_wrong_totals_and_price_by_size_become_problems():
     ex = readers.read_po_sheet(_doc(_head() + _block(rows=(("38", "9.50", 120), ("40", "10.00", 240))), _foot(qty=360, amt="3420.00")))
-    assert any("price differs" in w for w in ex["warnings"])
+    assert ex["lines"][0]["price_by_size"] == "38: 9.5, 40: 10"
+    assert not any("price differs" in w for w in ex["warnings"])           # per-size prices are entered by the program now: no reason to stop
     ex = readers.read_po_sheet(_doc(_head() + _block(total=999), _foot()))
     assert any("add up" in w for w in ex["warnings"])
     ex = readers.read_po_sheet(_doc(_head() + _block(), _foot(qty=400)))

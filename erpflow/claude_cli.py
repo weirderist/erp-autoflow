@@ -196,7 +196,7 @@ def run_claude(db, system, prompt, kind="new", proposal_id=None):
                  else parse_reply(str(obj.get("result") or "")))
 
 
-def ask_json(db, system, prompt, schema, kind="learn"):
+def ask_json(db, system, prompt, schema, kind="learn", fast=False):
     """One `claude -p` call that must answer with a JSON object of `schema` -> dict. Same limits, logging and safety flags as above;
     uses the stronger model / effort of the settings (claude.learn_model, claude.learn_effort)."""
     cfg = settings.load()["claude"]
@@ -211,7 +211,8 @@ def ask_json(db, system, prompt, schema, kind="learn"):
         except ValueError:
             raise BadReply("the reply was not a JSON object")
         return data
-    return _call(db, system, prompt, kind, None, parse, schema=schema, model=cfg.get("learn_model"), effort=cfg.get("learn_effort"))
+    model, effort = (cfg["model"], cfg["effort"]) if fast else (cfg.get("learn_model"), cfg.get("learn_effort"))      # fast = the everyday Sonnet of the formats
+    return _call(db, system, prompt, kind, None, parse, schema=schema, model=model, effort=effort)
 
 
 def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None, effort=None):

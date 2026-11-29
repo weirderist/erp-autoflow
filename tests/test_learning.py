@@ -225,7 +225,7 @@ def test_engine_flags_a_pack_sheet_then_fills_the_unit_from_a_checked_rule(root,
     (root / "a.pdf").write_bytes(b"%PDF")
     eng.analyze_file(f1)
     f = eng.db.one("SELECT * FROM files WHERE id=?", (f1,))
-    assert f["status"] == "needs_review" and "unit_label" in f["reason"]
+    assert f["status"] == "needs_review" and "Order Unit" in f["reason"]
     for i in range(3):
         _approve(eng.db, 100 + i, f"x 3 er packung y{i}", brand="LETTERHEAD brand", unit_label="3 Pack")
     for i in range(3):

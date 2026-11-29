@@ -180,7 +180,7 @@ def create_app(engine=None, start_threads=True):
         import os, subprocess, sys
         vbs = paths.CODE_ROOT / "ERP Autoflow.vbs"
         if os.name == "nt" and vbs.exists():
-            subprocess.Popen(f'cmd /c ping -n 5 127.0.0.1 >nul & wscript "{vbs}"', shell=True, creationflags=0x00000008)   # DETACHED_PROCESS
+            subprocess.Popen(f'cmd /c ping -n 5 127.0.0.1 >nul & wscript "{vbs}"', shell=True, creationflags=0x08000000 | 0x00000200)   # no window, own process group
         os._exit(0)
     app.state.restart = _restart
 
@@ -222,6 +222,23 @@ def create_app(engine=None, start_threads=True):
             "headless": c["entry"]["headless"], "browser_channel": c["entry"]["browser_channel"],
             "adapter": c["entry"]["adapter"], "erp": envfile.summary(),
         }
+
+    @app.post("/api/erp/open")
+    def erp_open():
+        eng.open_erp()
+        return {"ok": True}
+
+    @app.get("/api/choices")
+    def get_choices():
+        """Suggestions for the three optional boxes of the review form: the ERP's own spellings, plus what was typed before."""
+        from . import mapping
+        try:
+            pack_map = (mapping.load().get("units", {}) or {}).get("pack_map") or {}
+        except Exception:
+            pack_map = {}
+        units = ["PCS"] + [v for _, v in sorted(pack_map.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0)]
+        past = lambda f: [r["value"] for r in db.all("SELECT value, COUNT(*) n FROM hand_values WHERE field=? AND value<>'' GROUP BY value ORDER BY n DESC LIMIT 30", (f,))]
+        return {"unit_label": units, "certification": ["CMIA", "CMIA HIP", "GOTS", "OCS", "ECOVERO"], "description": past("description")}
 
     @app.get("/api/settings")
     def get_settings():

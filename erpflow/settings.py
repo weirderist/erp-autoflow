@@ -21,7 +21,8 @@ DEFAULTS = {
     "match_auto": 0.98,        # at or above: read locally with the saved format, no Claude call
     "match_one_agent": 0.90,   # below match_auto but at or above this: 1 agent; below: 2 agents
     "cluster_jaccard": 0.55,   # how alike two unknown PDFs must be to count as one new format
-    "review_first_n": 3,       # after a format is approved, this many further files are reviewed by a person
+    "autofix": True,          # Claude reads doubtful or incomplete values from the PDF text before a person is asked
+    "review_first_n": 0,       # after a format is approved, this many further files are reviewed by a person (0: only new formats and difficult orders reach a person)
     "ocr": {"dpi": 300, "conf_min": 80, "psm": 6, "lang": "eng", "tesseract_cmd": ""},
     "claude": {
         "mode": "auto",                # auto = call `claude -p`; paste = always show copy/paste screen
@@ -30,7 +31,7 @@ DEFAULTS = {
         "effort": "medium",
         "learn_model": "opus",         # the model that works out rules from what people typed (rare, small request)
         "learn_effort": "high",
-        "max_calls_per_hour": 8,
+        "max_calls_per_hour": 40,
         "timeout_s": 300,
         "max_pages_in_prompt": 3,
     },

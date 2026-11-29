@@ -224,8 +224,18 @@
        "selector": "#ddlstyle",
        "value": "{style_option}",
        "alt": [
-        "{style_option}({season_no})"
+        "{style_code}",
+        "{style_code}({season_no})"
        ]
+      },
+      {
+       "do": "sleep",
+       "ms": 900
+      },
+      {
+       "do": "expect_colours",
+       "table": "#tblcolordetails",
+       "column": "Color"
       },
       {
        "do": "select2",
@@ -416,6 +426,9 @@
        "do": "fill_grid",
        "table": "#tPKcsbody",
        "header_row": 0,
+       "by": "colours",
+       "values": "sizes",
+       "first_row": 1,
        "row": 1,
        "input": "input.calcqty"
       },
@@ -507,9 +520,11 @@
        "do": "fill_grid",
        "table": "#tPKcsbody",
        "header_row": 0,
+       "by": "colours",
+       "values": "rates",
+       "first_row": 2,
        "row": 2,
-       "input": "input.txtshiprate",
-       "value": "{rate|.2f}"
+       "input": "input.txtshiprate"
       },
       {
        "do": "click",

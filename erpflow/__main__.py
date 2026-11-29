@@ -13,7 +13,7 @@ import threading
 import time
 import webbrowser
 
-from . import paths, settings
+from . import paths, settings, winquiet
 
 IDLE_EXIT_S = 180            # window closed this long and no batch running -> quit
 
@@ -92,6 +92,7 @@ def main():
     ap.add_argument("--no-window", action="store_true", help="do not open the app window")
     ap.add_argument("--keep-running", action="store_true", help="do not quit by itself when the window is closed")
     a = ap.parse_args()
+    winquiet.install()                                     # no black windows flashing for git / claude / tesseract
     _log_to_file()
     paths.ensure_dirs()
     port = settings.load()["port"]

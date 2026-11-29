@@ -27,6 +27,10 @@ class Stopped(ERPError):
     committed = True
 
 
+class BrowserClosed(ERPError):
+    """The ERP browser window was closed (by a person) while an order was being typed."""
+
+
 class Aborted(ERPError):
     """Emergency stop pressed before Save: nothing was saved."""
 
@@ -68,6 +72,13 @@ class Adapter:
     def reachable(self):
         """False when the ERP cannot be reached on the network (checked before every order)."""
         return True
+
+    def alive(self):
+        """False when the ERP window was closed."""
+        return True
+
+    def show(self):
+        """Bring the ERP window to the front (open it first if needed)."""
 
     def close(self):
         pass

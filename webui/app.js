@@ -28,6 +28,10 @@ const fileBatch = { v: "" };
 const TITLES = { home: "Home", check: "Needs you", batches: "History", files: "Files", formats: "Buyer formats", settings: "Settings", log: "Activity log", claude: "Claude" };
 const STATUS_TEXT = { new: "Waiting to be read", needs_format: "New format: waiting for approval", needs_review: "Needs your check", ready: "Ready to enter",
   entering: "Entering now", rehearsed: "Rehearsed (not saved)", entered: "Entered", failed: "Failed", duplicate_file: "Same file again", skipped: "Skipped", error: "Error" };
+const LABELS = {"po_number": "PO Number", "po_date": "PO Date", "ship_date": "Ship Date", "del_date": "Delivery Date", "season": "Season", "buyer": "Buyer", "brand_text": "Brand (as printed)", "brand_name": "Brand", "brand_code": "Brand Code", "currency": "Currency", "terms": "Terms", "order_kind": "Order Type", "call_order": "Call Order", "total_amount": "Total Amount", "unit_label": "Order Unit", "description": "Description", "certification": "Certification", "ref_no": "Ref No", "destination": "Destination", "load_port": "Load Port", "assort_no": "Assortment No", "allowance": "Allowance", "style": "Style", "style_code": "Style No", "style_text": "Style (as printed)", "article": "Article", "article_no": "Article No", "colour": "Colour", "qty": "Quantity", "unit_price": "Unit Price", "line_total": "Line Total", "price_by_size": "Price by Size", "sizes": "Sizes", "rate": "Rate"};
+const nice = k => { k = String(k).split(".").pop(); return LABELS[k] || k.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase()); };
+const human = t => String(t == null ? "" : t).replace(/lines\[(\d+)\]\.([a-z_]+)/g, (m, n, k) => "line " + (+n + 1) + " " + nice(k)).replace(/(?:header|lines?)\.([a-z_]+)/g, (m, k) => nice(k))
+  .replace(/(^|[^A-Za-z])([a-z]+(?:_[a-z]+)+)(?![A-Za-z])/g, (m, a, k) => a + nice(k));
 let tick = 0, S = null, tab = "home", busy = false, open = null;   // open = {type, id} being worked on: the page does not refresh over it
 
 // ------------------------------------------------------------------ tabs and refresh
@@ -111,6 +115,7 @@ function home() {
       s.current ? h("div", { class: "note" }, "Now entering: " + s.current) : null,
       b.pause_reason && st !== "running" ? h("div", { class: "note" }, h("b", {}, "Why it is " + BSTAT[st].toLowerCase() + ": "), b.pause_reason) : null,
       b.needs_you && st === "running" ? h("div", { class: "note" }, b.needs_you + " file(s) are waiting for you under Needs you; the batch carries on with the rest.") : null,
+      s.erp_closed_pause ? h("div", { class: "note" }, h("button", { class: "primary", onclick: () => act(() => api("erp/open", "POST")) }, "Open ERP and continue"), "  The ERP window was closed. Nothing was saved for the order that was open.") : null,
       h("div", { class: "btnrow bigbtns mt-s" },
         btn("Pause", "pause", st === "running", "", null, "Only a running batch can be paused"),
         btn("Resume", "resume", st === "paused", st === "paused" ? "primary" : "", null, "Only a paused batch can be resumed"),
@@ -126,7 +131,7 @@ function home() {
         h("button", { disabled: true }, "Pause"), h("button", { disabled: true }, "Resume"), h("button", { disabled: true }, "Continue"), h("button", { class: "danger", disabled: true }, "Emergency stop"))));
   }
   cards.push(h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Mode"),
-    h("div", { class: "btnrow" }, mode, h("button", { onclick: () => act(() => api("open-folder/inbox", "POST")) }, "Open inbox folder"), h("button", { onclick: () => act(() => api("rescan", "POST")) }, "Look for new files"))),
+    h("div", { class: "btnrow" }, mode, h("button", { class: s.erp_closed_pause ? "primary" : "", title: "Opens the ERP window (signed in) and carries on if the batch stopped because the window was closed", onclick: () => act(() => api("erp/open", "POST")) }, s.erp_window ? "Show ERP window" : "Open ERP"), h("button", { onclick: () => act(() => api("open-folder/inbox", "POST")) }, "Open inbox folder"), h("button", { onclick: () => act(() => api("rescan", "POST")) }, "Look for new files"))),
     h("p", { class: "note" }, "Drop PDFs into the inbox folder: " + s.inbox + ". They move into the queue straight away, one batch per drop.")));
 
   // waiting batches
@@ -184,7 +189,7 @@ async function check(force) {
   for (const p of props) parts.push(proposalCard(p));
   parts.push(h("div", { class: "card" }, h("div", { class: "card-t" }, "Files to check (" + files.length + ")"),
     files.length ? files.map(f => h("div", { class: "item" },
-      h("div", {}, h("div", { class: "bold" }, f.name), h("div", { class: "mut small" }, (f.buyer || "") + " " + STATUS_TEXT[f.status] + ": " + (f.reason || ""))),
+      h("div", {}, h("div", { class: "bold" }, f.name), h("div", { class: "mut small" }, (f.buyer || "") + " " + STATUS_TEXT[f.status] + ": " + human(f.reason || ""))),
       h("button", { onclick: () => openFile(f.id) }, "Check"))) : h("p", { class: "mut" }, "Nothing to check.")));
   if (!open) root.replaceChildren(...parts);
 }
@@ -277,16 +282,18 @@ async function openFile(fid) {
   const hIn = {};
   const header = h("div", { class: "grid3" }, Object.keys(hdr).map(k => {
     hIn[k] = h("input", { type: "text", value: hdr[k] == null ? "" : String(hdr[k]), class: flagged.has("header." + k) ? "flag" : "" });
-    return h("div", { class: "lbl" }, h("label", {}, k), hIn[k]);
+    return h("div", { class: "lbl" }, h("label", {}, nice(k)), hIn[k]);
   }));
   const EXTRA = { unit_label: "Order Unit (empty = PCS)", description: "Description (empty = none)", certification: "Certification (empty = none)" };
+  let choices = {}; try { choices = await (await fetch("/api/choices")).json(); } catch (e) { /* suggestions are optional */ }
   Object.entries(EXTRA).forEach(([k, label]) => {                                  // details the program cannot always fill: the person may; the program learns from it
     if (k in hIn) return;
-    hIn[k] = h("input", { type: "text", value: "", placeholder: "type here if needed" });
+    hIn[k] = h("input", { type: "text", value: "", placeholder: "type here if needed", list: "dl_" + k });
+    header.append(h("datalist", { id: "dl_" + k }, (choices[k] || []).map(v => h("option", { value: v }))));
     header.append(h("div", { class: "lbl" }, h("label", {}, label), hIn[k]));
   });
   const missing = (ex.missing || []).filter(k => !(k in hdr) && !(k in EXTRA));
-  missing.forEach(k => { hIn[k] = h("input", { type: "text", value: "", class: "flag" }); header.append(h("div", { class: "lbl" }, h("label", {}, k + " (not found)"), hIn[k])); });
+  missing.forEach(k => { hIn[k] = h("input", { type: "text", value: "", class: "flag" }); header.append(h("div", { class: "lbl" }, h("label", {}, nice(k) + " (not found: type it)"), hIn[k])); });
   const rows = [];
   const mkRow = (L, i) => {
     const r = { L, i, cells: {}, sz: h("input", { type: "text", value: sizesText(L.sizes), class: flagged.has("lines[" + i + "].qty") || flagged.has("lines[" + i + "].sizes") ? "flag" : "" }) };
@@ -298,7 +305,7 @@ async function openFile(fid) {
   };
   ex.lines.forEach((L, i) => rows.push(mkRow(L, i)));
   const tbody = h("tbody", {}, rows.map(r => r.tr));
-  const grid = h("div", { class: "tw tall edit" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "l" }, "Pg"), lineKeys.map(k => h("th", { class: "l" }, k)), h("th", { class: "l" }, "sizes"))), tbody));
+  const grid = h("div", { class: "tw tall edit" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "l" }, "Pg"), lineKeys.map(k => h("th", { class: "l" }, nice(k))), h("th", { class: "l" }, "sizes"))), tbody));
   const addLine = ex.manual ? h("button", { class: "sm", onclick: () => { const r = mkRow({ _page: 1, sizes: {} }, rows.length); rows.push(r); tbody.append(r.tr); } }, "Add line") : null;
   const NUM = { qty: "int", unit_price: "num", line_total: "num" };
   function gather() {
@@ -316,7 +323,7 @@ async function openFile(fid) {
   }
   const msg = h("div", { id: "msg" });
   const probBox = h("div", {});
-  const showProbs = ps => probBox.replaceChildren(...ps.map(p => h("div", { class: "prob " + p.kind }, p.msg)));
+  const showProbs = ps => probBox.replaceChildren(...ps.map(p => h("div", { class: "prob " + p.kind }, human(p.msg))));
   showProbs(f.problems || []);
   async function send(action, override) {
     const body = { action, override };
@@ -329,7 +336,7 @@ async function openFile(fid) {
   root.replaceChildren(h("button", { onclick: () => { open = null; render(true); } }, "← Back"),
     h("div", { class: "split" }, h("div", {}, h("iframe", { src: "/api/files/" + fid + "/pdf" }), h("a", { href: "/api/files/" + fid + "/pdf", target: "_blank", class: "small mut" }, "Open the PDF in a new window")),
       h("div", { class: "stack" },
-        h("div", { class: "card" }, h("div", { class: "card-t" }, f.name), h("p", { class: "mut small" }, (f.buyer || "") + " · " + STATUS_TEXT[f.status] + (f.reason ? ": " + f.reason : "")), probBox,
+        h("div", { class: "card" }, h("div", { class: "card-t" }, f.name), h("p", { class: "mut small" }, (f.buyer || "") + " · " + STATUS_TEXT[f.status] + (f.reason ? ": " + human(f.reason) : "")), probBox,
           lowc.size ? h("p", { class: "note" }, "Some values came from a scan with low confidence: check them against the PDF.") : null),
         ex.manual ? h("div", { class: "card" }, h("div", { class: "card-t" }, "Enter this order by hand here, not in the ERP"),
           h("p", { class: "mut small" }, "Type the values from the PDF into the boxes below and press approve. The program enters the order into the ERP for you and learns this layout from what you typed, so similar orders need no typing. Typing it in the ERP yourself teaches the program nothing; if you already did, press 'Skip this file'.")) : null,

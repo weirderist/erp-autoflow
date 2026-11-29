@@ -17,6 +17,10 @@ Row scoping:  {"do":"click","selector":"text=StyleAdd","in_row":"{po_number}"}  
 Keys after typing:  {"do":"fill",...,"then_press":"Tab"}  (size boxes that take one value at a time).
 Row check:  {"do":"expect_row","text":"{po_number}"}  stops THIS file (not the batch) with "order not found" when the list has no such row.
 Native browser pop-ups (alert/confirm):  {"do":"dialog","action":"accept"}  once, before the step that opens them.
+Colours (one style row holds several colour rows):  {"do":"expect_colours","table":"#tblcolordetails","column":"Color"}  stops the order (a person decides)
+  when the colours the ERP shows for the style are not exactly the colours of the order.
+  {"do":"fill_grid","table":"..","by":"colours","values":"sizes|rates","row":1,"first_row":1,"input":"..."}  fills the grid row of EACH colour (found by the colour
+  text in its first two cells; with one colour and no such text the row number "row" is used), sizes by header text; per-size rates with values=rates.
 In rehearsal mode the step marked commit is NOT executed: the form is screenshotted instead and the record is abandoned.
 Templates: {name}  {name|%d/%m/%Y}  {unit_price|.2f}  {env.ERP_USER}  {port}. A name that does not exist is an error (fail closed).
 """
@@ -29,9 +33,9 @@ import time
 from urllib.parse import urlparse
 
 from .. import paths, settings
-from .base import Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
+from .base import BrowserClosed, Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
 
-STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage", "select2", "popup", "fill_grid", "expect_value", "expect_not_text"}
+STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage", "select2", "popup", "fill_grid", "expect_value", "expect_not_text", "expect_colours"}
 _TPL = re.compile(r"\{([A-Za-z_][\w.]*)(?:\|([^}]*))?\}")
 
 
@@ -133,6 +137,11 @@ def render(s, ctx, allow_missing=False):
     return _TPL.sub(sub, s)
 
 
+def _closed(e):
+    t = f"{type(e).__name__} {e}".casefold()
+    return "targetclosed" in t or "has been closed" in t or "browser closed" in t or "target closed" in t or "connection closed" in t
+
+
 class PlaywrightAdapter(Adapter):
     name = "playwright"
 
@@ -175,6 +184,21 @@ class PlaywrightAdapter(Adapter):
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.page.set_default_timeout(self.timeout)
         self._login()
+
+    def alive(self):
+        try:
+            return self.page is not None and not self.page.is_closed() and bool(self.ctx.pages)
+        except Exception:
+            return False
+
+    def show(self):
+        if self.page is None or not self.alive():
+            self.close()
+            self.start()
+        try:
+            self.page.bring_to_front()
+        except Exception:
+            pass
 
     def close(self):
         try:
@@ -400,6 +424,8 @@ class PlaywrightAdapter(Adapter):
                     self._popup(step, ctx)
                 elif do == "fill_grid":
                     self._fill_grid(step, ctx)
+                elif do == "expect_colours":
+                    self._expect_colours(step, ctx)
                 elif do == "expect_value":
                     got = self._loc(step["selector"], ctx).first.input_value().strip()
                     want = render(step["equals"], ctx).strip()
@@ -410,6 +436,8 @@ class PlaywrightAdapter(Adapter):
             except (Aborted, _Rehearsal, ERPError):
                 raise
             except Exception as e:
+                if _closed(e):
+                    raise BrowserClosed("the ERP window was closed")
                 raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {str(e)[:200]}")
 
     @staticmethod
@@ -472,20 +500,61 @@ class PlaywrightAdapter(Adapter):
         self.page.locator(ok).first.click()
         self.page.locator(label).first.wait_for(state="hidden", timeout=4000)
 
+    @staticmethod
+    def _squeeze(t):
+        return re.sub(r"[^a-z0-9]", "", str(t).casefold())
+
+    def _grid_row_labels(self, rows, first_row):
+        """[(row index, squeezed text of its first two cells)] for the data rows of a grid."""
+        out = []
+        for i in range(first_row, rows.count()):
+            cells = rows.nth(i).locator("td,th").all_inner_texts()
+            out.append((i, [self._squeeze(t) for t in cells[:2] if t.strip()]))
+        return out
+
     def _fill_grid(self, step, ctx):
-        """Fills one row of a size grid, matching each size to its column by the HEADER TEXT, never by position."""
+        """Fills size grid rows, matching each size to its column by the HEADER TEXT, never by position. One row ("row"), or with by=colours the
+        row of every colour of the order (found by the colour text; never by position when there are several colours)."""
         pg = self.page
         tbl = pg.locator(render(step["table"], ctx)).first
         rows = tbl.locator("tr")
         heads = [" ".join(t.split()) for t in rows.nth(step.get("header_row", 0)).locator("th,td").all_inner_texts()]
-        row = rows.nth(step["row"])
-        cells = row.locator("td")
-        want = {}
-        if "value" in step:
-            v = render(step["value"], ctx)
-            want = {n: v for n in (ctx.get("sizes") or {})}
-        else:
-            want = {n: (str(int(q)) if float(q) == int(q) else str(q)) for n, q in (ctx.get("sizes") or {}).items()}
+        inp = step.get("input", "input")
+        if step.get("by") != "colours":
+            if "value" in step:
+                v = render(step["value"], ctx)
+                want = {n: v for n in (ctx.get("sizes") or {})}
+            else:
+                want = {n: (str(int(q)) if float(q) == int(q) else str(q)) for n, q in (ctx.get("sizes") or {}).items()}
+            self._fill_row(rows.nth(step["row"]).locator("td"), heads, want, inp, step)
+            return
+        colours = ctx.get("colours") or [{"name": ctx.get("colour") or "", "sizes": ctx.get("sizes") or {}, "rates": {n: ctx.get("rate") for n in (ctx.get("sizes") or {})}}]
+        labels = self._grid_row_labels(rows, step.get("first_row", step.get("row", 1)))
+        used = set()
+        plan = []
+        for c in colours:
+            key = self._squeeze(c.get("name"))
+            hit = [i for i, lab in labels if key and key in lab]
+            if len(hit) == 1:
+                idx = hit[0]
+            elif not hit and len(colours) == 1 and "row" in step and not any(lab for _, lab in labels):
+                idx = step["row"]                                            # a one-colour grid that shows no colour text
+            else:
+                shown = [lab[0] for _, lab in labels if lab]
+                raise OrderNotFound(f"colour {c.get('name')!r} is not (exactly once) a row of the ERP grid (rows: {shown})")
+            if idx in used:
+                raise OrderNotFound(f"two colours of the order found the same grid row ({c.get('name')!r})")
+            used.add(idx)
+            src = c["rates"] if step.get("values") == "rates" else c["sizes"]
+            want = {n: (str(int(q)) if not isinstance(q, str) and float(q) == int(q) else str(q)) for n, q in src.items()}
+            plan.append((idx, want))
+        for i, lab in labels:
+            if lab and i not in used:
+                raise OrderNotFound(f"the ERP grid has a colour row ({lab[0]!r}) that the order does not have")
+        for idx, want in plan:
+            self._fill_row(rows.nth(idx).locator("td"), heads, want, inp, step)
+
+    def _fill_row(self, cells, heads, want, inp, step):
         if not want:
             raise StructuralError("the order has no sizes to enter")
         pos = {}
@@ -494,7 +563,6 @@ class PlaywrightAdapter(Adapter):
             if len(idx) != 1:
                 raise OrderNotFound(f"size {n!r} is not a column of the ERP grid (columns: {[h for h in heads if h]})")
             pos[n] = idx[0]
-        inp = step.get("input", "input")
         for n, i in pos.items():
             box = cells.nth(i).locator(inp).first
             box.fill(want[n])
@@ -512,6 +580,29 @@ class PlaywrightAdapter(Adapter):
             got = cells.nth(i).locator(inp).first.input_value().strip()
             if not self._same_text(got, want[n], True):
                 raise StructuralError(f"size {n}: typed {want[n]} but the grid shows {got!r}")
+
+    def _expect_colours(self, step, ctx):
+        """The colours the ERP shows for the chosen style must be exactly the order's colours (the style master decides them)."""
+        pg = self.page
+        rows = pg.locator(render(step["table"], ctx) + " tr")
+        heads = [" ".join(t.split()) for t in rows.first.locator("th,td").all_inner_texts()]
+        col = [i for i, h in enumerate(heads) if h.casefold() == step.get("column", "Color").casefold()]
+        if len(col) != 1:
+            raise StructuralError(f"colour table: no single column named {step.get('column', 'Color')!r} (columns: {heads})")
+        have = []
+        for i in range(1, rows.count()):
+            cell = rows.nth(i).locator("td").nth(col[0])
+            t = cell.inner_text().strip()
+            if not t:
+                try:
+                    t = cell.locator("input").first.input_value(timeout=500).strip()
+                except Exception:
+                    t = ""
+            if t:
+                have.append(t)
+        want = [c["name"] for c in (ctx.get("colours") or [{"name": ctx.get("colour") or ""}]) if c.get("name")]
+        if sorted(map(self._squeeze, have)) != sorted(map(self._squeeze, want)):
+            raise OrderNotFound(f"the colours of this style in the ERP {have} are not the colours of the order {want}: a person decides")
 
     @staticmethod
     def _read(loc, attr):
@@ -607,7 +698,8 @@ class PlaywrightAdapter(Adapter):
             return None
 
     def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
-        if self.page is None:
+        if self.page is None or not self.alive():
+            self.close()
             self.start()
         else:
             self._login()                                           # signed out after the ERP's idle time? sign in again (by hand) first

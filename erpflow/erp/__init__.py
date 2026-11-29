@@ -1,5 +1,5 @@
 """ERP adapters. Pick one with settings entry.adapter: "mock" (nothing leaves the program) or "playwright" (a real browser)."""
-from .base import Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values  # noqa: F401
+from .base import Aborted, Adapter, BrowserClosed, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values  # noqa: F401
 
 
 def make_adapter():

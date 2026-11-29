@@ -303,7 +303,8 @@ def read_po_sheet(doc):
             if len(prices) > 1:
                 L["unit_price"] = round(L["line_total"] / qty, 4)          # weighted average; the per-size prices are shown as text
                 L["price_by_size"] = ", ".join(f"{s}: {b['prices'][s]}" for s in sizes)
-                warn.append(f"lines[{k}].unit_price: the price differs between sizes ({sorted(prices)}); per-size prices are not entered automatically yet")
+                if any(b["prices"][s] is None for s in sizes):
+                    warn.append(f"lines[{k}].unit_price: some sizes have a price and some have none: check the prices by size")
             else:
                 L["unit_price"] = b["prices"][next(iter(sizes))]
         out["lines"].append(L)

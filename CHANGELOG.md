@@ -20,3 +20,9 @@ Fixes from an independent code review.
 - Protection against power cuts and network outages while an order is being saved (per-line tracking, safe resume).
 - Everything company-specific lives in `site/` (never committed); leak check blocks commits and pushes with buyer or company information.
 - In-app updates (Settings > Updates), `update.bat`, `rollback.bat`.
+
+## Unreleased
+- Closing the ERP window is no longer an error: the batch pauses politely, an **Open ERP** button (home page) reopens it and carries on. A window closed between two orders is simply reopened.
+- Claude reads doubtful or missing values from the PDF before a person is asked (every value must be printed on the page; kept only if the order gets better). Setting `autofix`.
+- Plain names on screen (PO Number, Unit Price …) and clearer "what to do" texts on Needs you.
+- No black console windows flash when started from the shortcut (children of the program start without a window).
