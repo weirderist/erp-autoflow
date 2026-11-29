@@ -61,6 +61,11 @@ class TableRule(BaseModel):
     row_start_pattern: str | None = None     # regex the key column must match to be a real line item
     stop_labels: list[str] = []              # words that start the totals / footer (table ends there)
     number_columns: list[str] = ["qty", "unit_price", "line_total"]
+    # mode "size_rows": the table has ONE ROW PER SIZE (size, price, quantity) and the whole table is ONE line item. Its style, colour
+    # etc. are not in the table: from_header maps line field -> header field name, e.g. {"style": "style_code", "colour": "colour"}.
+    mode: Literal["items", "size_rows"] = "items"
+    size_column: str = "size"                # size_rows: the column (in `columns`) holding the size name
+    from_header: dict[str, str] = {}
 
     @field_validator("columns")
     @classmethod
@@ -88,6 +93,11 @@ class TableRule(BaseModel):
 
     @model_validator(mode="after")
     def _key_in_columns(self):
+        if self.mode == "size_rows":
+            for need in (self.size_column, "qty"):
+                if need not in self.columns:
+                    raise ValueError(f"size_rows mode needs a {need!r} column")
+            return self
         if self.key_column not in self.columns:
             raise ValueError(f"key_column {self.key_column!r} is not one of the columns")
         return self
