@@ -344,19 +344,3 @@ def extract(doc, recipe, conf_min=80):
 def size_names(ex):
     """All size names an extraction shows (used to remember a format's sizes at approval)."""
     return sorted({k for L in ex["lines"] for k in (L.get("sizes") or {})})
-
-
-def diff_extractions(a, b):
-    """Field-by-field differences between two extractions of the same PDF (used for the 2-agent cross-check)."""
-    d = []
-    for grp in ("header", "totals"):
-        for k in sorted(set(a[grp]) | set(b[grp])):
-            if a[grp].get(k) != b[grp].get(k):
-                d.append(f"{grp}.{k}: A={a[grp].get(k)!r}  B={b[grp].get(k)!r}")
-    if len(a["lines"]) != len(b["lines"]):
-        d.append(f"number of line items: A={len(a['lines'])}  B={len(b['lines'])}")
-    for i, (x, y) in enumerate(zip(a["lines"], b["lines"])):
-        for k in sorted((set(x) | set(y)) - {"_page"}):
-            if x.get(k) != y.get(k):
-                d.append(f"lines[{i}].{k}: A={x.get(k)!r}  B={y.get(k)!r}")
-    return d

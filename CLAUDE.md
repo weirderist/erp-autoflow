@@ -15,7 +15,7 @@ they drop PDFs in `inbox/`, press Start/Pause/Resume in the local GUI, and watch
 ## Layout
 `erpflow/` code: `pdfread` (pdfplumber + Tesseract) -> `fingerprint` (format match / clustering) -> `extract` (recipe applied locally) -> `validate` -> `engine` (queue, 2 threads: prep + entry) -> `erp/` adapters (`mock`, `dsl` = Playwright driven by `config/erp_adapter.json`).
 `claude_cli.py` wraps `claude -p`; `server.py` + `webui/` = GUI; `mock_erp.py` + `mock_erp/` = practice ERP page.
-Recipes are data (JSON), never code. Thresholds live in `config/settings.json` (`erpflow/settings.py` has defaults): match >= 0.98 local read, 0.90-0.98 one agent, < 0.90 two agents cross-checked.
+Recipes are data (JSON), never code. Thresholds live in `config/settings.json` (`erpflow/settings.py` has defaults): match >= 0.98 local read, below that one agent.
 Also: `settings.py` (+ `data/local_settings.json` written by the Settings page), `envfile.py` (.env), `localdraft.py`, `rules.py`; `mock_erp2/` = multi-screen practice ERP (`/mock-erp2/`); `tools/steps_from_codegen.py` turns a `playwright codegen` recording into DSL steps; `webui/app.css` = window layout.
 GUI rule: colours only via `var(--...)` from `webui/theme.css`; insert PDF text with `textContent`, never `innerHTML`.
 

@@ -228,6 +228,13 @@ def read_pdf(path, sha=None):
     return Doc(sha, pages)
 
 
+def may_hold_several(path):
+    """A text PDF of two or more pages: the only kind that is ever cut into orders. Looks at page 1's text layer only (no OCR)."""
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        return len(pdf.pages) > 1 and bool((pdf.pages[0].extract_text() or "").strip())
+
+
 def load_doc(path, sha):
     """Parsed document from the cache, or read the PDF (and OCR) once and cache it."""
     cache = paths.CACHE / f"{sha}.json.gz"

@@ -9,7 +9,7 @@ Problem kinds decide where a file goes:
 import json
 import re
 
-from . import settings
+from . import labels, settings
 
 
 def po_key(header, cfg=None):
@@ -31,21 +31,21 @@ def validate(ex, fields_cfg=None, db=None, file_id=None, format_id=None):
 
     for name, spec in fc.get("header", {}).items():
         if spec.get("required") and h.get(name) in (None, ""):
-            probs.append(_p("structural", f"header.{name}", f"required header field '{name}' not found"))
+            probs.append(_p("structural", f"header.{name}", f"{labels.nice(name)} was not found on the PDF"))
     if not ex.get("table_found"):
-        probs.append(_p("structural", "lines", "line-item table header not found"))
+        probs.append(_p("structural", "lines", "the table of order lines was not found"))
     elif not lines:
-        probs.append(_p("structural", "lines", "no line items found"))
+        probs.append(_p("structural", "lines", "no order lines were found"))
 
     for name, spec in fc.get("line", {}).items():
         if not spec.get("required"):
             continue
         absent = [i for i, L in enumerate(lines) if L.get(name) in (None, "")]
         if lines and len(absent) == len(lines):
-            probs.append(_p("structural", f"lines.{name}", f"required line field '{name}' empty on every line"))
+            probs.append(_p("structural", f"lines.{name}", f"{labels.nice(name)} is empty on every line"))
         else:
             for i in absent:
-                probs.append(_p("data", f"lines[{i}].{name}", f"required line field '{name}' is empty"))
+                probs.append(_p("data", f"lines[{i}].{name}", f"line {i + 1}: {labels.nice(name)} is empty"))
 
     for i, L in enumerate(lines):
         qty = L.get("qty")
@@ -85,7 +85,7 @@ def validate(ex, fields_cfg=None, db=None, file_id=None, format_id=None):
     for w in ex.get("warnings", []):
         probs.append(_p("data", w.split(":")[0], w))
     for path in ex.get("low_conf", []):
-        probs.append(_p("ocr", path, f"{path}: OCR confidence below the limit; compare with the PDF"))
+        probs.append(_p("ocr", path, f"{path}: hard to read on the scan (OCR); compare with the PDF"))
 
     if db is not None:
         key = po_key(h, cfg)

@@ -28,7 +28,7 @@ install_shortcuts.bat
 
 ## The person at the PC needs to know
 - Drop PDFs into the **ERP Inbox** shortcut. Press Start on the batch.
-- To update: Settings > Updates > Check for updates > Update now. Only when no batch is running.
+- To update: Settings > Updates > Update. The program restarts by itself. Only when no batch is running.
 - If anything looks wrong: do not fix it by hand. Press Pause, tell the developer.
 
 

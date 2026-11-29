@@ -1,3 +1,13 @@
+## 0.5.0
+- Update is one button; the program restarts by itself (restart.bat) and refuses to stop in the middle of an order. The ERP window is closed properly.
+- ERP safety: a line the ERP shows only as sizes is no longer typed a second time; closing the ERP window or not being signed in keeps the order Ready and pauses.
+- Multi-colour orders refuse differing texts, unnamed colours, part quantities, zero prices and impossible dates.
+- Claude no longer receives digits from the values read; it points at the place and this PC reads the value. Incomplete files go to Claude before a person.
+- The screen no longer waits while Claude works. Dead ends removed (Try Claude again, Read again, unreadable files listed under Needs you).
+- Buyer formats: Remove, Restore, Delete permanently.
+- Rollback with --restore-data works on Windows.
+- Removed: the copy-and-paste Claude screen. If Claude cannot be used: Try Claude again, or enter the order by hand.
+
 ## 0.4.1
 Fixes from an independent code review.
 - Practice mode: an adapter without a Save step marked `commit` is refused (it would have saved real orders); a practice run that never stopped is reported as possibly saved.

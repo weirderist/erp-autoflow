@@ -187,7 +187,12 @@ class PlaywrightAdapter(Adapter):
 
     def alive(self):
         try:
-            return self.page is not None and not self.page.is_closed() and bool(self.ctx.pages)
+            if self.page is None:
+                return False
+            if self.ctx is not None:
+                self.ctx.cookies()      # playwright learns that a person closed the window only while a call is made: make a harmless one
+                return not self.page.is_closed() and bool(self.ctx.pages)
+            return not self.page.is_closed()
         except Exception:
             return False
 
@@ -214,6 +219,21 @@ class PlaywrightAdapter(Adapter):
         return {"port": self.port, "base_url": render(self.cfg.get("base_url", ""), {"port": self.port})}
 
     def _login(self):
+        try:
+            self._sign_in()
+        except Exception as e:
+            if _closed(e) or (self.page is not None and not self.alive()):    # a person closed the window: say exactly that
+                raise BrowserClosed("the ERP window was closed")
+            raise
+
+    def _ensure_open(self):
+        if self.page is None or not self.alive():
+            self.close()
+            self.start()
+        else:
+            self._login()                       # signed out after the ERP's idle time? sign in again first
+
+    def _sign_in(self):
         lg = self.cfg.get("login")
         if not lg:
             return
@@ -228,11 +248,16 @@ class PlaywrightAdapter(Adapter):
             except Exception:
                 pass
             if getattr(self, "on_need_login", None):
-                self.on_need_login()
+                self.on_need_login(True)
             try:
                 self.page.locator(ok_sel).first.wait_for(state="visible", timeout=int(lg.get("wait_s", 300)) * 1000)
-            except Exception:
+            except Exception as e:
+                if _closed(e):
+                    raise BrowserClosed("the ERP window was closed")
                 raise StructuralError(f"the ERP is not signed in: log in in the open browser window, then press Resume ({lg.get('wait_s', 300)} s passed)")
+            finally:
+                if getattr(self, "on_need_login", None):
+                    self.on_need_login(False)
             return
         try:
             self.page.locator(ok_sel).first.wait_for(state="visible", timeout=4000)
@@ -479,7 +504,7 @@ class PlaywrightAdapter(Adapter):
         want = w
         opts.nth(hits[0]).click()
         shown = " ".join(pg.locator(f"#select2-{sel.lstrip('#')}-container").first.inner_text().split())
-        if want.casefold() not in shown.casefold() and shown.casefold() not in want.casefold():
+        if not shown or (want.casefold() not in shown.casefold() and shown.casefold() not in want.casefold()):
             raise StructuralError(f"dropdown {sel}: shows {shown!r} after choosing {want!r}")
 
     def _popup(self, step, ctx):
@@ -633,6 +658,8 @@ class PlaywrightAdapter(Adapter):
                 if sz:
                     rec["sizes"] = {}
                     els = row.locator(sz["selector"])
+                    # shortcut: one row per size. An ERP that lists a size once per colour shows only the last row here, so a multi-colour
+                    # order fails the read-back (safe: the batch pauses); match by colour once that page of the real ERP has been recorded.
                     for j in range(els.count()):
                         rec["sizes"][els.nth(j).locator(sz["name"]).first.inner_text().strip()] = self._read(els.nth(j).locator(sz["qty"]).first, sz.get("qty_attr", "text")).strip()
                 out["lines"].append(rec)
@@ -658,14 +685,13 @@ class PlaywrightAdapter(Adapter):
         self.last_find_error = ""
         if not self.cfg.get("find_order"):
             return None
-        if self.page is None:
-            self.start()
-        else:
-            try:
-                self._login()
-            except ERPError as e:
-                self.last_find_error = str(e)
-                return None
+        try:
+            self._ensure_open()
+        except BrowserClosed:
+            raise
+        except ERPError as e:
+            self.last_find_error = str(e)
+            return None
         ctx = dict(self._base())
         ctx.update(values["header"])
         ctx["lines"] = values["lines"]
@@ -673,6 +699,8 @@ class PlaywrightAdapter(Adapter):
               "skip_stages": set(), "stage": None, "stage_intents": set()}
         try:
             self._steps(self.cfg["find_order"], ctx, st, check_commit=False)
+        except BrowserClosed:
+            raise
         except ERPError as e:
             self.last_find_error = str(e)
             return None
@@ -686,23 +714,20 @@ class PlaywrightAdapter(Adapter):
         """Lines the ERP already holds for this order, read with the read-back steps. None = cannot tell."""
         if not self.cfg.get("readback"):
             return None
-        if self.page is None:
-            self.start()
+        self._ensure_open()
         ctx = dict(self._base())
         ctx.update(values["header"])
         ctx.update(known or {})
         ctx["lines"] = values["lines"]
         try:
             return self._readback(ctx)
+        except BrowserClosed:
+            raise
         except ERPError:
             return None
 
     def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
-        if self.page is None or not self.alive():
-            self.close()
-            self.start()
-        else:
-            self._login()                                           # signed out after the ERP's idle time? sign in again (by hand) first
+        self._ensure_open()
         known = dict(known or {})
         ctx = dict(self._base())
         ctx.update(values["header"])

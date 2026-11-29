@@ -26,7 +26,8 @@ def pair(root, tmp_path):
     (dev / "VERSION").write_text("1.0.0\n"); (dev / "requirements.txt").write_text("fastapi\n"); (dev / "app.py").write_text("print(1)\n")
     (dev / "erpflow").mkdir(); (dev / "erpflow" / "db.py").write_text("SCHEMA_VERSION = 3\n")
     git(dev, "add", "-A"); git(dev, "commit", "-qm", "v1"); git(dev, "push", "-q", "origin", "release")
-    r = subprocess.run(["git", "clone", "-q", "-b", "release", str(origin), str(pc)], capture_output=True, text=True)
+    r = subprocess.run(["git", "clone", "-q", "-c", "core.autocrlf=false", "-b", "release", str(origin), str(pc)],   # the test PC's own
+                       capture_output=True, text=True)                                                                  # git setting must not change bytes
     assert r.returncode == 0, r.stderr
 
     def publish(version, extra=None):

@@ -149,7 +149,7 @@ def slug(s):
 
 def next_format_id(buyer, source_type):
     base = f"{slug(buyer)}-{source_type}"
-    n = 1 + sum(1 for f in paths.FORMATS.glob(f"{base}-v*.json"))
+    n = 1 + max((int(m.group(1)) for f in paths.FORMATS.glob(f"{base}-v*.json") if (m := re.search(r"-v(\d+)$", f.stem))), default=0)   # never reuse a living number
     return f"{base}-v{n}", n
 
 

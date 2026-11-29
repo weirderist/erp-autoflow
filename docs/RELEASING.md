@@ -42,7 +42,7 @@ git checkout erp-site
 The pre-push hook runs the leak check over everything being pushed and refuses if a buyer name, private address, PDF or `.env` is in it.
 
 ## On the company PC
-Nothing to type: **Settings > Updates > Check for updates > Update now** (or double-click `update.bat`). It
+Nothing to type: **Settings > Updates > Update** (or double-click `update.bat`). It
 - refuses while a batch is running,
 - backs up the database (`data\backups\pre-update-*.db`),
 - moves to the new release, installs new packages only if they changed,

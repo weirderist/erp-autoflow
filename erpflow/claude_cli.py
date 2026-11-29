@@ -1,10 +1,8 @@
 """Claude: used ONLY to learn a new buyer format (write a recipe). Never to read a file's values.
 
-Two ways to ask, same request text and same checks on the answer:
-  auto   `claude -p` on this PC's Claude login (Pro/Max subscription, no API key, no per-token bill)
-  paste  the GUI shows the request; a person pastes it into the Claude app and pastes the JSON reply back
+Asked with `claude -p` on this PC's Claude login (Pro/Max subscription, no API key, no per-token bill).
 
-Every automatic call is:  one prompt in, one JSON reply out. Tools off, no MCP servers, no slash commands, no session saved,
+Every call is:  one prompt in, one JSON reply out. Tools off, no MCP servers, no slash commands, no session saved,
 custom short system prompt, run from an empty folder, memory / CLAUDE.md / git context switched off, JSON checked against the
 recipe schema. A reply that is not valid JSON in that shape is rejected, so prose can never enter the pipeline.
 ANTHROPIC_API_KEY is removed from the child's environment: in -p mode a present key ALWAYS wins over the subscription login.
@@ -39,7 +37,7 @@ class ClaudeError(Exception):
 
 
 class ClaudeUnavailable(ClaudeError):
-    """CLI missing or not logged in: fall back to copy/paste."""
+    """CLI missing or not logged in."""
 
 
 class ClaudeCapped(ClaudeError):
@@ -102,7 +100,7 @@ def build_request(kind, doc, existing=None, problems=None, answer=None):
               "An earlier recipe for this layout was wrong. Write a recipe that makes the program read exactly these values (same number of "
               "lines, same sizes per line) from the page below:", typed]
     if kind == "repair" and problems:
-        p += ["", "THE EXISTING RECIPE FAILED ON THIS DOCUMENT WITH:"] + [f"- {x}" for x in problems[:8]]
+        p += ["", "THE EXISTING RECIPE FAILED ON THIS DOCUMENT WITH:"] + [f"- {mask.hide_digits(mask.mask_text(x))}" for x in problems[:8]]
     hints = settings.resolve("config/claude_hints.md")
     if hints.exists() and hints.read_text(encoding="utf-8").strip():     # this company's own notes about its buyers' sheets (site/, never committed)
         p += ["", "NOTES FROM THE PERSON WHO KNOWS THESE ORDERS (they win over your own guess):",
@@ -111,16 +109,9 @@ def build_request(kind, doc, existing=None, problems=None, answer=None):
     return SYSTEM, "\n".join(p)
 
 
-def paste_request_text(system, prompt):
-    """The same request as one block of text for a person to paste into the Claude app."""
-    schema = json.dumps(draft_schema(), separators=(",", ":"))
-    return (f"{system}\n\nThe JSON must match this JSON Schema exactly:\n{schema}\n\n{prompt}\n\n"
-            "Reply with the JSON object only.")
-
-
 # ------------------------------------------------------------------ reply handling
 def parse_reply(text):
-    """Text (from a paste or the CLI 'result' field) -> RecipeDraft. Raises BadReply."""
+    """Text (the CLI 'result' field) -> RecipeDraft. Raises BadReply."""
     t = text.strip()
     t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.S)
     a, b = t.find("{"), t.rfind("}")
@@ -165,7 +156,7 @@ def usage_summary(db):
     day = time.time() - 86400
     r = db.one("SELECT COUNT(*) n, COALESCE(SUM(input_tokens+cache_read+cache_write),0) i, COALESCE(SUM(output_tokens),0) o "
                "FROM claude_calls WHERE ts > ?", (day,))
-    return {"mode": cfg["mode"], "calls_hour": calls_last_hour(db), "cap_hour": cfg["max_calls_per_hour"],
+    return {"calls_hour": calls_last_hour(db), "cap_hour": cfg["max_calls_per_hour"],
             "calls_24h": r["n"], "input_tokens_24h": r["i"], "output_tokens_24h": r["o"],
             "blocked_until": db.kv_get("claude_blocked_until"), "installed": bool(find_binary())}
 

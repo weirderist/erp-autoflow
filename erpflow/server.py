@@ -176,18 +176,37 @@ def create_app(engine=None, start_threads=True):
         return {"new": eng.scan_inbox(), "reanalysed": eng.reanalyze_waiting()}
 
     # ---------------------------------------------------------------- updates
+    def _quit():
+        import os
+        eng.shutdown()                       # threads finish their step and the ERP window closes properly
+        os._exit(0)
+    app.state.quit = _quit
+
     def _restart():
+        """After an update: restart.bat starts the new version, the same way the program was started (no black window from the shortcut)."""
         import os, subprocess, sys
-        vbs = paths.CODE_ROOT / "ERP Autoflow.vbs"
-        if os.name == "nt" and vbs.exists():
-            subprocess.Popen(f'cmd /c ping -n 5 127.0.0.1 >nul & wscript "{vbs}"', shell=True, creationflags=0x08000000 | 0x00000200)   # no window, own process group
+        eng.shutdown()
+        bat = paths.CODE_ROOT / "restart.bat"
+        if os.name == "nt" and bat.exists():
+            quiet = Path(sys.executable).name.lower() == "pythonw.exe"
+            flags = (0x08000000 if quiet else 0x00000010) | 0x00000200          # hidden, or its own console; own process group
+            subprocess.Popen(["cmd", "/c", str(bat), "quiet" if quiet else "window"], cwd=str(paths.CODE_ROOT), creationflags=flags)
         os._exit(0)
     app.state.restart = _restart
 
     def _busy():
-        if eng.run_state() == "running" or eng.current:
-            return "A batch is running: press Pause and wait until the current order is finished, then update."
+        if eng.run_state() == "running" or eng.current or db.one("SELECT 1 FROM files WHERE status='entering'"):
+            return "A batch is running: press Pause and wait until the current order is finished, then try again."
         return None
+
+    @app.post("/api/quit")
+    def quit_():
+        """Used by restart.bat: close properly, but never in the middle of an order."""
+        why = _busy()
+        if why:
+            raise HTTPException(409, why)
+        threading.Timer(0.3, app.state.quit).start()
+        return {"ok": True}
 
     @app.get("/api/update")
     def update_info():
@@ -202,14 +221,20 @@ def create_app(engine=None, start_threads=True):
 
     @app.post("/api/update/apply")
     def update_apply(body: dict = Body(default={})):
+        if eng.updating:
+            raise HTTPException(400, "an update is already running")
+        eng.updating = True                  # set BEFORE looking whether a batch runs: nothing can start in between
+        restarting = False
         try:
             res = updater.apply(busy=_busy, db=db, converge=bool(body.get("converge")))
+            if res["updated"]:
+                threading.Timer(1.5, app.state.restart).start()
+                res["restarting"] = restarting = True
+            return res
         except updater.UpdateError as e:
             return JSONResponse({"detail": str(e), "converge_needed": e.converge_needed}, status_code=400)
-        if res["updated"]:
-            threading.Timer(1.5, app.state.restart).start()
-            res["restarting"] = True
-        return res
+        finally:
+            eng.updating = restarting
 
     # ---------------------------------------------------------------- settings
     def _settings_view():
@@ -217,7 +242,7 @@ def create_app(engine=None, start_threads=True):
         return {
             "inbox_dir": c.get("inbox_dir", ""), "inbox_path": str(paths.INBOX),
             "delay_s": c["entry"]["delay_s"], "batch_gap_seconds": c["batch_gap_seconds"], "review_first_n": c["review_first_n"],
-            "max_calls_per_hour": c["claude"]["max_calls_per_hour"], "claude_mode": c["claude"]["mode"],
+            "max_calls_per_hour": c["claude"]["max_calls_per_hour"],
             "local_draft": c["local_draft"], "learn_rules": c["learn_rules"],
             "headless": c["entry"]["headless"], "browser_channel": c["entry"]["browser_channel"],
             "adapter": c["entry"]["adapter"], "erp": envfile.summary(),
@@ -284,10 +309,6 @@ def create_app(engine=None, start_threads=True):
             ch["review_first_n"] = int(num("review_first_n", 0, 50))
         if "max_calls_per_hour" in body:
             cl["max_calls_per_hour"] = int(num("max_calls_per_hour", 1, 100))
-        if "claude_mode" in body:
-            if body["claude_mode"] not in ("auto", "paste"):
-                raise HTTPException(400, "claude mode must be auto or paste")
-            cl["mode"] = body["claude_mode"]
         for k in ("local_draft", "learn_rules"):
             if k in body:
                 ch[k] = bool(body[k])
@@ -353,10 +374,10 @@ def create_app(engine=None, start_threads=True):
 
     @app.post("/api/files/{fid}/retry")
     def retry(fid: int):
-        f = need(db.one("SELECT * FROM files WHERE id=?", (fid,)), "file")
-        if f["status"] not in ("failed", "error", "skipped"):
-            raise HTTPException(400, "only failed or skipped files can be re-read")
-        db.set_file(fid, "new", reason=None)
+        try:
+            eng.retry_file(fid)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         return {"ok": True}
 
     # ---------------------------------------------------------------- format requests
@@ -369,7 +390,7 @@ def create_app(engine=None, start_threads=True):
         if full:
             rep = js(p["report_json"], {})
             out.update(local=bool(rep.get("local")), report=rep, draft_a=js(p["draft_a"]), draft_b=js(p["draft_b"]), values_a=js(p["values_a"]), values_b=js(p["values_b"]),
-                       request_text=p["request_text"], has_a=bool(p["draft_a"]), has_b=bool(p["draft_b"]))
+                       has_a=bool(p["draft_a"]), has_b=bool(p["draft_b"]))
         return out
 
     @app.get("/api/proposals")
@@ -394,11 +415,11 @@ def create_app(engine=None, start_threads=True):
         eng.reject_proposal(pid)
         return {"ok": True}
 
-    @app.post("/api/proposals/{pid}/paste")
-    def paste(pid: int, body: dict = Body(...)):
+    @app.post("/api/proposals/{pid}/again")
+    def again(pid: int):
         try:
-            eng.paste_reply(pid, body.get("slot", "a"), body.get("text", ""))
-        except (claude_cli.BadReply, ValueError) as e:
+            eng.try_again(pid)
+        except ValueError as e:
             raise HTTPException(400, str(e))
         return {"ok": True}
 
@@ -424,10 +445,18 @@ def create_app(engine=None, start_threads=True):
 
     @app.post("/api/formats/{fid}/retire")
     def retire(fid: str, body: dict = Body(default={})):
-        r = need(recipe.get_format(fid), "format")
-        r.retired = bool(body.get("retired", True))
-        recipe.save_format(r)
-        db.event("info", f"format {fid} {'retired' if r.retired else 'restored'}")
+        try:
+            eng.retire_format(fid, bool(body.get("retired", True)))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True}
+
+    @app.post("/api/formats/{fid}/delete")
+    def delete_format(fid: str):
+        try:
+            eng.delete_format(fid)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         return {"ok": True}
 
     @app.post("/api/formats/{fid}/rules/reset")

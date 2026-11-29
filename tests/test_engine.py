@@ -173,22 +173,6 @@ def test_rehearsal_does_not_record_po(root, monkeypatch):
     assert eng.db.counts_by_status() == {"entered": 1}
 
 
-def test_paste_mode_and_bad_reply(root, monkeypatch):
-    import time
-    monkeypatch.setattr(time, "time", lambda t=time.time: t() + 5)
-    (paths.CONFIG / "settings.json").write_text(json.dumps({"claude": {"mode": "paste"}, "entry": {"delay_s": 0}, "local_draft": False}))
-    drop([("a1.pdf", "acme", 1, 12, False)])
-    eng = make_engine(root)
-    settle(eng); eng.set_run_state("running"); eng.process_proposals()
-    p = eng.db.one("SELECT * FROM proposals")
-    assert p["status"] == "needs_paste" and "MASKED PAGE TEXT" in p["request_text"] and '"labels"' in p["request_text"]
-    with pytest.raises(claude_cli.BadReply):
-        eng.paste_reply(p["id"], "a", "Sure, here is the recipe!")
-    good = json.dumps(fixture_draft("acme").model_dump())
-    eng.paste_reply(p["id"], "a", "```json\n" + good + "\n```")
-    assert eng.db.one("SELECT status FROM proposals")["status"] == "awaiting_approval"
-
-
 def test_claude_limits_and_failures(root, monkeypatch):
     import time
     monkeypatch.setattr(time, "time", lambda t=time.time: t() + 5)
@@ -207,4 +191,4 @@ def test_claude_limits_and_failures(root, monkeypatch):
     eng.claude_runner = unavailable
     eng.db.update("proposals", p["id"], retry_after=None)
     eng.process_proposals()
-    assert eng.db.one("SELECT status FROM proposals")["status"] == "needs_paste"                # falls back to copy/paste
+    assert eng.db.one("SELECT status FROM proposals")["status"] == "needs_paste"                # waits for a person: Try again, or by hand

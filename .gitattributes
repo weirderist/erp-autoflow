@@ -1,0 +1,2 @@
+# Windows command files must arrive with Windows line endings on every PC (cmd can misread labels otherwise).
+*.bat text eol=crlf

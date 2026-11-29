@@ -83,6 +83,11 @@ def render_doc(doc, max_pages=3, max_lines=120):
     return "\n".join(parts)
 
 
+def hide_digits(s):
+    """Every digit -> 9, except the program's own line numbering ('line 2')."""
+    return re.sub(r"(\bline \d+)|\d", lambda m: m.group(1) or "9", str(s))
+
+
 def mask_text(s, extra=()):
     """Free text (e.g. an existing recipe written as JSON) with the hidden terms, and `extra` words such as the buyer's name, replaced by [X]."""
     terms = list(load_terms())

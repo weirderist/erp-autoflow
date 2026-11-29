@@ -91,6 +91,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-window", action="store_true", help="do not open the app window")
     ap.add_argument("--keep-running", action="store_true", help="do not quit by itself when the window is closed")
+    ap.add_argument("--restarted", action="store_true", help="started again after an update: the open window comes back by itself")
     a = ap.parse_args()
     winquiet.install()                                     # no black windows flashing for git / claude / tesseract
     _log_to_file()
@@ -104,7 +105,7 @@ def main():
         return
     import uvicorn
     from .server import create_app
-    if not a.no_window:
+    if not a.no_window and not a.restarted:
         threading.Timer(1.5, _open_window, args=(url,)).start()
     print(f"ERP Autoflow running at {url}")
     try:

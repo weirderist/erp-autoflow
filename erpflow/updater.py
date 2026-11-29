@@ -158,8 +158,16 @@ def _save_history(h):
     atomic.write_text(_history_file(), json.dumps(h[-20:], indent=1))
 
 
+def _python():
+    """The console python: under pythonw (desktop shortcut) a child started with it gets one hidden console that ITS children share,
+    so nothing flashes."""
+    exe = Path(sys.executable)
+    twin = exe.with_name("python.exe")
+    return str(twin) if exe.name.lower() == "pythonw.exe" and twin.exists() else str(exe)
+
+
 def _pip(root, run=subprocess.run):
-    r = run([sys.executable, "-m", "pip", "install", "-r", "requirements.txt", "--disable-pip-version-check"], cwd=root, capture_output=True, text=True, timeout=900)
+    r = run([_python(), "-m", "pip", "install", "-r", "requirements.txt", "--disable-pip-version-check"], cwd=root, capture_output=True, text=True, timeout=900)
     if r.returncode != 0:
         raise UpdateError("installing the new packages failed: " + (r.stderr or r.stdout)[-300:])
 
@@ -235,7 +243,7 @@ def apply(root=None, busy=lambda: None, db=None, branch=BRANCH, pip=_pip, selfch
         if selfcheck:
             selfcheck()
         else:
-            r = subprocess.run([sys.executable, "-m", "erpflow.selfcheck"], cwd=root, capture_output=True, text=True, timeout=180)
+            r = subprocess.run([_python(), "-m", "erpflow.selfcheck"], cwd=root, capture_output=True, text=True, timeout=180)
             if r.returncode != 0:
                 raise UpdateError((r.stdout + r.stderr).strip()[-400:])
     except Exception as e:
@@ -264,6 +272,16 @@ def cur_branch_name(root, commit):
         return b if b != "HEAD" else BRANCH
     except UpdateError:
         return BRANCH
+
+
+def _copy_db(src, dst):
+    """Through sqlite, not by deleting files: on Windows an open database cannot be deleted, and the newest rows sit in its -wal file."""
+    a, b = sqlite3.connect(str(src)), sqlite3.connect(str(dst))
+    try:
+        a.backup(b)
+    finally:
+        a.close()
+        b.close()
 
 
 def rollback(root=None, busy=lambda: None, restore_data=False, pip=_pip):
@@ -295,11 +313,8 @@ def rollback(root=None, busy=lambda: None, restore_data=False, pip=_pip):
     if restore_from:
         db = paths.DATA / "queue.db"
         aside = paths.DATA / f"queue-before-rollback-{time.strftime('%Y%m%d-%H%M%S')}.db"
-        shutil.copy2(db, aside)
-        for ext in ("", "-wal", "-shm"):
-            if Path(str(db) + ext).exists():
-                Path(str(db) + ext).unlink()
-        shutil.copy2(restore_from, db)
+        _copy_db(db, aside)
+        _copy_db(restore_from, db)
     _git(root, "reset", "--hard", last["from"])
     h.pop()
     _save_history(h)
@@ -313,9 +328,37 @@ def rollback(root=None, busy=lambda: None, restore_data=False, pip=_pip):
             (f" The data from before the update was put back; the newer data is in {aside.name}." if restore_from else "")}
 
 
+def ask_to_quit(port):
+    """Ask a running ERP Autoflow to close properly. -> None (closed, or not running) or why it must not be stopped now."""
+    import urllib.error
+    import urllib.request
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b""), timeout=5).close()
+    except urllib.error.HTTPError as e:
+        if e.code == 409:
+            return json.loads(e.read().decode("utf-8", "replace")).get("detail", "a batch is running")
+        try:                                   # an older running version has no /api/quit: ask what it is doing instead
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
+                st = json.load(r)
+            if st.get("run_state") == "running" or st.get("current"):
+                return "A batch is running: press Pause and wait until the current order is finished, then try again."
+        except (OSError, ValueError):
+            pass
+    except OSError:
+        pass                                   # nothing answers: not running (or frozen), restart.bat stops what is left
+    return None
+
+
 def main(argv=None):
     argv = argv or sys.argv[1:]
     cmd = argv[0] if argv else "check"
+    if cmd == "quit":                          # restart.bat: no database is opened here
+        from . import settings
+        why = ask_to_quit(settings.load()["port"])
+        if why:
+            print("NOT RESTARTED:", why)
+            print("(Only if the program is frozen:  restart.bat force)")
+        return 1 if why else 0
     from .db import DB
     paths.ensure_dirs()
     db = DB()
@@ -338,7 +381,7 @@ def main(argv=None):
         elif cmd == "rollback":
             print(rollback(busy=busy, restore_data="--restore-data" in argv)["message"])
         else:
-            print("usage: python -m erpflow.updater check|apply|rollback")
+            print("usage: python -m erpflow.updater check|apply|rollback|quit")
             return 2
         return 0
     except UpdateError as e:

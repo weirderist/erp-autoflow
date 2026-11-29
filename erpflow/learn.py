@@ -103,12 +103,13 @@ SCHEMA = {"type": "object", "properties": {"rules": {"type": "array", "items": {
 
 
 def build_prompt(field, rows, failed):
-    ex = "\n".join(f"{i + 1}. typed: {r['value'] or '(left empty)'}\n   item text: {mask.mask_text(r['evidence'])[:700]}"
+    ex = "\n".join(f"{i + 1}. typed: {r['value'] or '(left empty)'}\n   item text: {mask.hide_digits(mask.mask_text(r['evidence']))[:700]}"
                    for i, r in enumerate(rows[-MAX_EXAMPLES:]))
-    bad = "".join(f"- {r['kind']} / trigger \"{r['trigger']}\" / value \"{r['value']}\": REJECTED because {json.loads(r['examples_json'] or '[{}]')[0].get('reason', '')}\n"
+    why = lambda r: mask.hide_digits(mask.mask_text(json.loads(r['examples_json'] or '[{}]')[0].get('reason', '')))     # reasons quote item text
+    bad = "".join(f"- {r['kind']} / trigger \"{r['trigger']}\" / value \"{r['value']}\": REJECTED because {why(r)}\n"
                   for r in failed[-6:])
     return (f"A person typed the form field \"{FIELDS[field]}\" by hand for these purchase orders of ONE brand. For each, you see the value "
-            f"they typed and the item text of the PDF (lower case, punctuation removed).\n\n{ex}\n\n"
+            f"they typed and the item text of the PDF (lower case, punctuation removed, every digit shown as 9: use a template with \\d+ for a number, never a phrase with 9).\n\n{ex}\n\n"
             "Find rules that predict the typed value from the item text. Kinds:\n"
             "- constant: the same value for every order (trigger empty).\n"
             "- contains: the value is used exactly when the item text contains a phrase (1 to 5 words, lower case, no punctuation).\n"

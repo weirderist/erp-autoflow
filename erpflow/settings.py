@@ -25,7 +25,6 @@ DEFAULTS = {
     "review_first_n": 0,       # after a format is approved, this many further files are reviewed by a person (0: only new formats and difficult orders reach a person)
     "ocr": {"dpi": 300, "conf_min": 80, "psm": 6, "lang": "eng", "tesseract_cmd": ""},
     "claude": {
-        "mode": "auto",                # auto = call `claude -p`; paste = always show copy/paste screen
         "binary": "claude",
         "model": "sonnet",
         "effort": "medium",

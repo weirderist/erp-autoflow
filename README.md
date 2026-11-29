@@ -8,7 +8,7 @@ Reads buyer purchase-order PDFs and types them into the browser-only ERP, learni
 3. Press **Start** on the batch. One batch runs at a time; the others wait in the queue. The program starts in **PRACTICE RUN**: it fills the ERP form and takes a picture but does **not** save.
 4. When a new buyer layout appears, the **Needs you** tab shows the file next to what was read. Check it, type the buyer name, press **Approve**.
 5. When the rehearsal pictures look right, press **Switch to LIVE**. From then on orders are saved in the ERP.
-6. **Pause** stops after the current order; **Resume** carries on. **Emergency stop** abandons the order being typed if Save has not been pressed yet; after checking the ERP press **Continue**. **Cancel batch** drops the orders not yet entered.
+6. **Pause** stops after the current order; **Resume** carries on. **Emergency stop** abandons the order being typed if Save has not been pressed yet; after checking the ERP press **Resume**. **Cancel batch** drops the orders not yet entered.
 Anything unusual (unreadable scan, number that does not add up, ERP error) stops at **Needs you**; nothing doubtful is ever entered.
 
 Other pages: **History** (every batch by day and hour, CSV report per batch, archive finished batches out of the queue folder), **Files**, **Buyer formats** (learned rules), **Settings** (ERP login, inbox folder, speed, batch gap, Claude limits), **Activity log**, **Claude**.

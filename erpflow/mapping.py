@@ -63,7 +63,7 @@ def detect_brand(cfg, header, top_text="", hashes=()):
     hits = [name for name, b in cfg.get("brands", {}).items() if any(_squeeze(m) in hay for m in b.get("match", []) if _squeeze(m))]
     if len(hits) != 1:
         raise MappingError("cannot tell which buyer this order is from (" + ("matches " + ", ".join(hits) if hits else "no known brand text found")
-                           + "): choose the buyer on the review screen")
+                           + "): type the brand name into the Brand box")
     return hits[0]
 
 
@@ -111,25 +111,48 @@ def _rates_by_size(x, sizes):
     return {n: out[n] for n in sizes}
 
 
+BY_HAND = "type this order in the ERP yourself, then press Skip this file"
+
+
+def _whole(v, what):
+    """A quantity as a whole number; 12.5 is refused, never cut to 12."""
+    try:
+        d = Decimal(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", str(v).strip()))      # thousands commas only: "12,5" is refused
+        if d == int(d):
+            return int(d)
+    except (InvalidOperation, ValueError, OverflowError):
+        pass
+    raise MappingError(f"{what}: '{v}' is not a whole number")
+
+
 def _merge_colours(L):
     """One style with several colours (the ERP keeps them as colour rows inside ONE style row): the colours go to line['colours'], the line carries
     the totals. A different style in the same order is not automated (none was seen in the real orders)."""
     styles = {x["style_code"] for x in L}
     if len(styles) > 1:
-        raise MappingError(f"{len(styles)} different styles in one order ({', '.join(sorted(styles))[:80]}): enter this one by hand")
+        raise MappingError(f"{len(styles)} different styles in one order ({', '.join(sorted(styles))[:80]}): {BY_HAND}")
     if not any(x.get("sizes") for x in L):
         if len(L) > 1:
-            raise MappingError(f"{len(L)} lines without sizes: enter this one by hand")
+            raise MappingError(f"{len(L)} lines without sizes: {BY_HAND}")
         return L[0]
+    for k in ("description", "certification", "pack"):               # one style row holds ONE of each: colours that differ cannot be merged
+        if len({" ".join(str(x.get(k) or "").split()).casefold() for x in L} - {""}) > 1:
+            raise MappingError(f"the colours of this order have different {k} texts: {BY_HAND}")
+    if len(L) > 1 and any(not str(x.get("colour") or "").strip() for x in L):
+        raise MappingError("one of the colour blocks has no colour name: type the colour")
     colours, totals = [], {}
     for x in L:
-        sizes = {str(k): int(v) for k, v in (x.get("sizes") or {}).items() if v not in (None, "")}
+        sizes = {str(k): _whole(v, f"size {k}") for k, v in (x.get("sizes") or {}).items() if v not in (None, "")}
         if not sizes:
             raise MappingError(f"colour {x.get('colour') or '?'} has no sizes")
+        if any(q < 0 for q in sizes.values()):
+            raise MappingError(f"colour {x.get('colour') or '?'} has a quantity below zero")
         qty = x.get("qty")
-        if qty not in (None, "") and sum(sizes.values()) != int(qty):
+        if qty not in (None, "") and sum(sizes.values()) != _whole(qty, "the quantity"):
             raise MappingError(f"colour {x.get('colour') or '?'}: the sizes add up to {sum(sizes.values())}, the quantity says {qty}")
         rates = _rates_by_size(x, sizes)
+        if any(Decimal(rates[n]) <= 0 for n, q in sizes.items() if q):
+            raise MappingError(f"colour {x.get('colour') or '?'} has a unit price of zero or less")
         colours.append({"name": str(x.get("colour") or "").strip(), "article_no": str(x.get("article_no") or "").strip(), "sizes": sizes,
                         "qty": sum(sizes.values()), "rates": rates})
         for n, q in sizes.items():
@@ -149,6 +172,15 @@ def _merge_colours(L):
 
 def apply(header, lines, cfg=None, top_text="", hashes=()):
     """Returns (header, lines) with the ERP fields added. Raises MappingError when something needed is missing or unknown."""
+    try:
+        return _apply(header, lines, cfg, top_text, hashes)
+    except MappingError:
+        raise
+    except Exception as e:          # a typed date like 2026-02-30, a broken entry in the mapping file: a person looks, never a crash
+        raise MappingError(f"a value of this order could not be understood ({type(e).__name__}: {e})")
+
+
+def _apply(header, lines, cfg, top_text, hashes):
     cfg = cfg if cfg is not None else load()
     if not cfg:
         return header, lines
@@ -177,14 +209,14 @@ def apply(header, lines, cfg=None, top_text="", hashes=()):
     preset = str(h.get("unit_label") or "").strip()        # typed by a person on the review screen, or set by a rule they approved: it wins
     hint = None if preset else cfg.get("pack_hint_regex")
     if hint and any(re.search(hint, str(x.get("colour") or "")) for x in L) and not h.get("pack"):
-        raise MappingError("the colour text looks like a multi-pack (two colours joined by a hyphen): check the Order Unit by hand")
+        raise MappingError("the colour text looks like a multi-pack (two colours joined by a hyphen): fill in the Order Unit box")
     pack = h.get("pack") or next((x.get("pack") for x in L if x.get("pack")), None)
     if preset:
         unit = preset
     elif _flag(pack) and str(pack) != "1":
         fmt = cfg.get("units", {}).get("pack_format") or ((cfg.get("units", {}).get("pack_map") or {}).get(str(pack)) and "{pack}")
         if not fmt:
-            raise MappingError("this is a pack order and the Order Unit for packs is not set up: choose it on the review screen")
+            raise MappingError("this is a pack order: fill in the Order Unit box")
         unit = (cfg.get("units", {}).get("pack_map") or {}).get(str(pack)) or fmt.format(pack=pack)
     else:
         unit = d.get("unit", "PCS")
@@ -221,7 +253,7 @@ def apply(header, lines, cfg=None, top_text="", hashes=()):
         try:
             if amt not in (None, "") and x.get("qty") and abs(float(amt) / float(x["qty"]) - float(x["rate"])) > 0.005:
                 raise MappingError(f"the PDF's total amount / quantity ({float(amt) / float(x['qty']):.4f}) is not the unit price ({x['rate']}): "
-                                   "the prices differ by size, enter this one by hand")
+                                   f"the prices differ by size: {BY_HAND}")
         except (TypeError, ValueError):
             pass
     return h, L
