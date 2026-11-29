@@ -31,7 +31,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import updater, claude_cli, extract as X, fingerprint, localdraft, paths, pdfread, recipe, rules, settings, validate as V
+from . import updater, claude_cli, extract as X, fingerprint, localdraft, mapping, paths, pdfread, recipe, rules, settings, validate as V
 from .db import DB
 from .erp import Aborted, ERPError, OrderNotFound, Stopped, make_adapter
 from .erp.base import compare_values
@@ -887,6 +887,11 @@ class Engine:
         fid = row["id"]
         ex = json.loads(row["extracted_json"])
         values = {"header": ex["header"], "lines": ex["lines"]}
+        try:
+            values["header"], values["lines"] = mapping.apply(ex["header"], ex["lines"])
+        except mapping.MappingError as e:
+            self.db.set_file(fid, "needs_review", reason=str(e))
+            return True
         rehearsal = self.rehearsal()
         po_key = V.po_key(ex["header"])
         if not rehearsal and fid in self._hold_ids():
