@@ -239,11 +239,15 @@ class PlaywrightAdapter(Adapter):
             return
         ctx = self._base()
         ok_sel = lg["logged_in"]
-        try:                                    # already signed in (the normal case): do NOT open the login page, that can sign the person out
-            self.page.locator(ok_sel).first.wait_for(state="visible", timeout=1500)
+        # Opening the login page can sign the person out, so it is the LAST resort: first this page (it may still be loading, or keep the
+        # marker in a closed menu), then the page seen after the last sign-in (the ERP itself shows the login page if the session ended).
+        if self.page.url != "about:blank" and self._signed_in(ok_sel, 4000):
             return
-        except Exception:
-            pass
+        home = self._home_page(lg, ctx)
+        if home:
+            self.page.goto(home)
+            if self._signed_in(ok_sel, 5000):
+                return
         self.page.goto(render(lg["url"], ctx))
         if lg.get("manual"):
             # nobody's password is stored: a person signs in in the open browser window; the robot waits (up to wait_s) and carries on
@@ -263,6 +267,7 @@ class PlaywrightAdapter(Adapter):
             finally:
                 if getattr(self, "on_need_login", None):
                     self.on_need_login(False)
+            self._remember_home(lg, ctx)
             return
         try:
             self.page.locator(ok_sel).first.wait_for(state="visible", timeout=4000)
@@ -274,6 +279,37 @@ class PlaywrightAdapter(Adapter):
             self.page.locator(ok_sel).first.wait_for(state="visible", timeout=self.timeout)
         except Exception as e:
             raise StructuralError(f"login did not succeed (could not see {ok_sel}): {e}")
+        self._remember_home(lg, ctx)
+
+    def _signed_in(self, ok_sel, ms):
+        try:
+            self.page.locator(ok_sel).first.wait_for(state="attached", timeout=ms)
+            return True
+        except Exception as e:
+            if _closed(e):
+                raise
+            return False
+
+    def _home_page(self, lg, ctx):
+        """A signed-in page of this ERP: "home_url" of the adapter file, else the one seen after the last sign-in."""
+        if lg.get("home_url"):
+            return render(lg["home_url"], ctx)
+        try:
+            url = (paths.DATA / "erp_home.txt").read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+        base = render(self.cfg.get("base_url", ""), {"port": self.port}, allow_missing=True)
+        return url if urlparse(url).netloc and urlparse(url).netloc == urlparse(base).netloc else None
+
+    def _remember_home(self, lg, ctx):
+        try:
+            self.page.wait_for_load_state("load", timeout=5000)
+        except Exception:
+            pass
+        url = self.page.url
+        if url.startswith("http") and urlparse(url).path.rstrip("/") != urlparse(render(lg["url"], ctx)).path.rstrip("/"):
+            paths.DATA.mkdir(parents=True, exist_ok=True)
+            (paths.DATA / "erp_home.txt").write_text(url, encoding="utf-8")
 
     # ------------------------------------------------------------ steps
     def _shot(self, tag, label):
@@ -336,6 +372,8 @@ class PlaywrightAdapter(Adapter):
         def seen(d):
             if d.type == "beforeunload":                 # "leave this page?" while a half-filled form is abandoned
                 d.accept()
+            elif d.type == "alert" and not self._expect and self._harmless(d.message):
+                d.accept()
             elif self._expect:
                 action, self._expect = self._expect, None
                 d.accept() if action == "accept" else d.dismiss()
@@ -349,10 +387,36 @@ class PlaywrightAdapter(Adapter):
         if text:
             raise self._unknown_message(text)
 
+    def _message_box(self):
+        """(text, OK-button selector) of an ERP message box that is on the screen right now, else None."""
+        boxes = {(s.get("label_selector", "#AlertlabelFL"), s.get("ok_selector", "#btnOkR"))
+                 for sec in ("open_new", "open_existing", "entry", "find_order") for s in _walk_steps(self.cfg.get(sec)) if s.get("do") == "popup"}
+        for label, ok in boxes | {("#AlertlabelFL", "#btnOkR")}:
+            try:
+                loc = self.page.locator(label).first
+                if loc.is_visible():
+                    return " ".join(loc.inner_text().split()), ok
+            except Exception:
+                continue
+        return None
+
+    def _harmless(self, text):
+        """Only "data loaded" and what this company listed ("harmless_popups": ["part of the text", ...] in the adapter file)."""
+        known = ["data loaded successfully"] + [t for t in self.cfg.get("harmless_popups", []) if t.strip()]
+        return any(t.casefold() in " ".join(text.split()).casefold() for t in known)
+
+    def _clear_harmless(self):
+        box = self._message_box()
+        if box and self._harmless(box[0]):
+            self.page.locator(box[1]).first.click()
+            self.page.wait_for_timeout(400)
+
     def _steps(self, steps, ctx, st, check_commit=True):
         self._watch_dialogs()
         for i, step in enumerate(steps):
             self._check_dialog()
+            if step.get("do") != "popup":                    # a "popup" step reads its own expected message
+                self._clear_harmless()
             if "if" in step and not render(step["if"], ctx).strip():     # a mistyped field name is an error, never a silent skip
                 continue
             if st["abort"] is not None and st["abort"].is_set() and not st["committed"]:
@@ -499,6 +563,14 @@ class PlaywrightAdapter(Adapter):
                 if _closed(e):
                     raise BrowserClosed("the ERP window was closed")
                 self._check_dialog()
+                box = self._message_box()                    # a message box nobody expected blocks the step: say so, never retry into it
+                if (box and self._harmless(box[0]) and not step.get("commit") and not step.get("_again")
+                        and do in ("click", "fill", "type", "select", "check", "wait", "select2")):    # it popped up DURING the step
+                    self.page.locator(box[1]).first.click()
+                    self._steps([{**step, "_again": True}], ctx, st, check_commit)                    # once; never a Save
+                    continue
+                if box:
+                    raise self._unknown_message(box[0])
                 raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {str(e)[:200]}")
 
         self._check_dialog()
@@ -828,7 +900,7 @@ class PlaywrightAdapter(Adapter):
 
     def _abandon(self):
         """Leave a half-filled form without saving it."""
-        try:
-            self.page.goto("about:blank")
+        try:                                    # back to a signed-in page, so the next order does not need the login page
+            self.page.goto(self._home_page(self.cfg.get("login") or {}, self._base()) or "about:blank")
         except Exception:
             pass

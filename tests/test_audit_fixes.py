@@ -10,7 +10,7 @@ import pytest
 import make_samples as ms
 from erpflow import autofix, claude_cli, learn, mapping, paths, pdfread, recipe, updater
 from erpflow.engine import CHECKING, WINDOW_CLOSED, _same_line
-from erpflow.erp import BrowserClosed, StructuralError
+from erpflow.erp import BrowserClosed, OrderNotFound, StructuralError
 from erpflow.erp.base import Adapter
 from test_engine import StubClaude, drop, make_engine, settle
 
@@ -425,3 +425,94 @@ def test_the_example_login_address_and_the_program_card():
     assert logins and all(x["url"] == "{base_url}/Login/LoginIndex" and x["manual"] is True for x in logins)
     js = (paths.WEB / "app.js").read_text(encoding="utf-8")
     assert js.count("programCard()") == 2 and "confirm(\"Restart" in js and "confirm(\"Quit" in js
+
+
+BOX = ("<button id=go onclick='window.went=1'>Go</button><div id=ov style='position:fixed;inset:0;background:#fff'>"
+       "<span id=AlertlabelFL>{}</span><button id=btnOkR onclick='ov.remove()'>OK</button></div>")
+
+
+@pytest.mark.parametrize("text, harmless, goes_on", [("Budget is not approved", [], False), ("Budget is not approved", ["budget is not"], True),
+                                                     ("Data Loaded SuccessFully", [], True)])
+def test_a_message_box_nobody_expected_stops_the_order_unless_known_harmless(root, text, harmless, goes_on):
+    pw = pytest.importorskip("playwright.sync_api")
+    from erpflow.erp.dsl import PlaywrightAdapter
+    a = PlaywrightAdapter()
+    a.cfg["harmless_popups"] = harmless
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch()
+        a.page = b.new_page()
+        a.page.set_default_timeout(1500)
+        a.page.set_content(BOX.format(text))
+
+        def run():
+            a._steps([{"do": "click", "selector": "#go"}], {}, {"rehearsal": True, "committed": False, "abort": None, "vars": {}}, check_commit=False)
+        if goes_on:
+            run()
+            assert a.page.evaluate("window.went") == 1
+        else:
+            with pytest.raises(StructuralError, match=text) as e:
+                run()
+            assert e.value.ask_person
+        b.close()
+
+
+def test_a_harmless_message_that_pops_up_during_a_step_is_closed_and_the_step_done_once(root):
+    pw = pytest.importorskip("playwright.sync_api")
+    from erpflow.erp.dsl import PlaywrightAdapter
+    a = PlaywrightAdapter()
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch()
+        a.page = b.new_page()
+        a.page.set_default_timeout(1500)
+        a.page.set_content(BOX.format("Data Loaded SuccessFully").replace("style='", "style='display:none;")
+                           .replace("<button id=go onclick='window.went=1'>", "<button id=go style='display:none' onclick='window.went=(window.went||0)+1'>"))
+        a.page.evaluate("setTimeout(() => { go.style.display = ''; ov.style.display = ''; }, 400)")
+        a._steps([{"do": "click", "selector": "#go"}], {}, {"rehearsal": True, "committed": False, "abort": None, "vars": {}}, check_commit=False)
+        assert a.page.evaluate("window.went") == 1
+        b.close()
+
+
+# ------------------------------------------------------------------ staying signed in between orders
+def test_the_login_page_is_not_opened_between_orders(root):
+    pw = pytest.importorskip("playwright.sync_api")
+    from erpflow.erp.dsl import PlaywrightAdapter
+    a = PlaywrightAdapter()
+    a.cfg["base_url"] = "http://erp.example.org"
+    a.cfg["login"] = {"url": "{base_url}/login", "logged_in": "text=Sales Management", "manual": True, "wait_s": 8}
+    hits = []
+
+    def serve(route):
+        path = route.request.url.split("erp.example.org")[1]
+        hits.append(path)
+        body = {"/login": "<p>log in</p><script>setTimeout(() => location = '/home', 3500)</script>",      # a person signs in
+                "/home": "<p>Sales Management</p>"}.get(path, "<p>an order form</p>")
+        route.fulfill(content_type="text/html", body=body)
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch()
+        a.page = b.new_page()
+        a.page.route("http://erp.example.org/**", serve)
+        a._login()                                              # first time: the login page, a person signs in
+        assert hits.count("/login") == 1 and (paths.DATA / "erp_home.txt").read_text().endswith("/home")
+        a.page.goto("http://erp.example.org/form")                     # where an order leaves the browser
+        a._login()
+        a._abandon()                                            # what practice mode does after each order
+        a._login()
+        assert hits.count("/login") == 1 and a.page.url.endswith("/home")
+        b.close()
+
+
+class NotThere(Adapter):
+    closed = 0
+
+    def enter(self, *a, **kw):
+        raise OrderNotFound("the ERP list has no row")
+
+    def close(self):
+        NotThere.closed += 1
+
+
+def test_one_file_going_to_a_person_keeps_the_erp_window_for_the_next(root):
+    eng = one_ready(root)
+    eng.adapter_factory = NotThere
+    eng.enter_next()
+    assert the_file(eng)["status"] == "needs_review" and eng.adapter is not None and NotThere.closed == 0

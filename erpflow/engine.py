@@ -1406,9 +1406,8 @@ class Engine:
             self.db.event("warn", f"the ERP could not be opened: {e}", fid)
             self._pause(f"The ERP could not be opened, nothing was typed. Press Open ERP, sign in, then press Resume. ({e})")
             return True
-        if problem:
+        if problem:                                     # this file only: the window (and the sign-in) stays for the next one
             self.db.set_file(fid, "needs_review", reason=problem)
-            self._drop_adapter()
             return True
         # Claim the file in ONE statement that also checks the batch is still running: a Stop, Pause or Cancel pressed while the ERP was
         # being looked at (above) is never undone. The stop flag is NOT cleared here; only Start / Resume / Continue clear it.
@@ -1435,7 +1434,6 @@ class Engine:
             self.db.set_file(fid, "needs_review", reason=f"The ERP did not accept this order: {e}. Nothing was entered. Check that value in the ERP "
                              "and on this form, then press Approve; or type the order in the ERP yourself and press Skip this file.")
             self.db.event("warn", f"order not found in the ERP: {e}", fid)
-            self._drop_adapter()
             return True
         except Stopped as e:                                     # emergency stop between two lines: the order is partly in the ERP
             rec["committed"] = 1
@@ -1466,7 +1464,8 @@ class Engine:
                 self.db.set_file(fid, "failed", reason="Nothing was saved, three times. Look at the ERP window for what is wrong, then press Approve to "
                                  f"try again, or Skip this file. ({str(e)[:240]})")
             self.db.event("error", f"entry failed: {e}", fid)
-            self._drop_adapter()
+            if isinstance(e, BrowserClosed):                    # otherwise the window stays open: closing it would mean signing in again
+                self._drop_adapter()
             if settings.load()["entry"]["pause_on_failure"]:
                 self._pause(f"{row['name']}: {e}")
             return True
@@ -1563,8 +1562,8 @@ class Engine:
             try:
                 self._tend_window()
                 did = self.enter_next()
-                if not did and self.adapter is not None and self.run_state() != "running" and not self.keep_open:
-                    self._drop_adapter()                        # close the browser while paused / stopped
+                if not did and self.adapter is not None and self.run_state() not in ("running", "paused") and not self.keep_open:
+                    self._drop_adapter()                        # a paused batch keeps its window: nobody has to sign in again
             except Exception:
                 self.db.event("error", "entry loop: " + traceback.format_exc()[-700:])
                 self._pause("internal error in the entry loop (see Log)")
