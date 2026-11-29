@@ -335,7 +335,7 @@ def ask_to_quit(port):
     try:
         urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b""), timeout=5).close()
     except urllib.error.HTTPError as e:
-        if e.code == 409:
+        if e.code in (400, 409):
             return json.loads(e.read().decode("utf-8", "replace")).get("detail", "a batch is running")
         try:                                   # an older running version has no /api/quit: ask what it is doing instead
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:

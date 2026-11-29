@@ -238,8 +238,13 @@ class PlaywrightAdapter(Adapter):
         if not lg:
             return
         ctx = self._base()
-        self.page.goto(render(lg["url"], ctx))
         ok_sel = lg["logged_in"]
+        try:                                    # already signed in (the normal case): do NOT open the login page, that can sign the person out
+            self.page.locator(ok_sel).first.wait_for(state="visible", timeout=1500)
+            return
+        except Exception:
+            pass
+        self.page.goto(render(lg["url"], ctx))
         if lg.get("manual"):
             # nobody's password is stored: a person signs in in the open browser window; the robot waits (up to wait_s) and carries on
             try:
@@ -316,8 +321,38 @@ class PlaywrightAdapter(Adapter):
                 return False
         return True
 
+    @staticmethod
+    def _unknown_message(text):
+        e = StructuralError(f'the ERP showed a pop-up the program does not know: "{text[:200]}"')
+        e.ask_person = True                              # never typed again by itself
+        return e
+
+    def _watch_dialogs(self):
+        """Browser pop-ups (alert / confirm): without this the browser closes them unseen and typing carries on."""
+        if getattr(self, "_watched", None) is self.page:
+            return
+        self._watched, self._expect, self._dialog = self.page, None, None
+
+        def seen(d):
+            if d.type == "beforeunload":                 # "leave this page?" while a half-filled form is abandoned
+                d.accept()
+            elif self._expect:
+                action, self._expect = self._expect, None
+                d.accept() if action == "accept" else d.dismiss()
+            else:
+                self._dialog = d.message or "(empty)"
+                d.dismiss()                              # the cautious answer: Cancel
+        self.page.on("dialog", seen)
+
+    def _check_dialog(self):
+        text, self._dialog = getattr(self, "_dialog", None), None
+        if text:
+            raise self._unknown_message(text)
+
     def _steps(self, steps, ctx, st, check_commit=True):
+        self._watch_dialogs()
         for i, step in enumerate(steps):
+            self._check_dialog()
             if "if" in step and not render(step["if"], ctx).strip():     # a mistyped field name is an error, never a silent skip
                 continue
             if st["abort"] is not None and st["abort"].is_set() and not st["committed"]:
@@ -393,7 +428,7 @@ class PlaywrightAdapter(Adapter):
                     except Exception:
                         raise OrderNotFound(f"the ERP list has no row for {txt!r}")
                 elif do == "dialog":
-                    self.page.once("dialog", lambda d, a=step.get("action", "accept"): d.accept() if a == "accept" else d.dismiss())
+                    self._expect = step.get("action", "accept")
                 elif do == "type":
                     loc = self._loc(step["selector"], ctx)
                     loc.fill("")
@@ -463,7 +498,10 @@ class PlaywrightAdapter(Adapter):
             except Exception as e:
                 if _closed(e):
                     raise BrowserClosed("the ERP window was closed")
+                self._check_dialog()
                 raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {str(e)[:200]}")
+
+        self._check_dialog()
 
     @staticmethod
     def _same_text(a, b, numeric=False):
@@ -521,7 +559,7 @@ class PlaywrightAdapter(Adapter):
         allow = [render(a, ctx).casefold() for a in step.get("allow", [])]
         deny = [d.casefold() for d in step.get("deny", ["not ", "fail", "error", "already", "duplicate", "exist", "invalid", "cannot", "can't", "unable"])]
         if any(d in text.casefold() for d in deny) or not any(a in text.casefold() for a in allow):
-            raise StructuralError(f"the ERP says: {text[:200]!r}")
+            raise self._unknown_message(text)
         self.page.locator(ok).first.click()
         self.page.locator(label).first.wait_for(state="hidden", timeout=4000)
 

@@ -7,6 +7,19 @@ from . import atomic, paths
 KEYS = ("ERP_URL", "ERP_USER", "ERP_PASSWORD")
 
 
+def clean_address(addr):
+    """The ERP address is only the server part: scheme, host and port. The program adds the page paths itself, so a path or a trailing slash
+    typed here would produce pages that do not exist (for example the login page path repeated in front of every page)."""
+    from urllib.parse import urlsplit
+    a = str(addr or "").strip()
+    if not a:
+        return ""
+    if "://" not in a:
+        a = "http://" + a
+    u = urlsplit(a)
+    return f"{u.scheme}://{u.netloc}"
+
+
 def _file():
     return paths.ROOT / ".env"
 
@@ -26,6 +39,8 @@ def read():
 def write(changes):
     """changes: {KEY: value}; only KEYS are accepted; a value of None is left alone. Other lines and comments are kept."""
     changes = {k: v for k, v in changes.items() if k in KEYS and v is not None}
+    if "ERP_URL" in changes:
+        changes["ERP_URL"] = clean_address(changes["ERP_URL"])
     for k, v in changes.items():
         if re.search(r"[\r\n]", v):
             raise ValueError(f"{k} must be a single line")

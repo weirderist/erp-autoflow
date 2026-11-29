@@ -73,6 +73,21 @@ setInterval(refresh, 2000);
 function fail(e) { alert(e.message || String(e)); }
 async function act(fn) { if (busy) return; busy = true; try { await fn(); } catch (e) { fail(e); } finally { busy = false; await refresh(); render(true); } }
 
+// ------------------------------------------------------------------ restart and quit
+const goodbye = text => document.body.replaceChildren(h("p", { style: "padding:40px;font-size:18px" }, text));
+async function restartProgram() {
+  if (!confirm("Restart the program now?\n\nDo this only when no batch is running. A black window opens: leave it open while you work.")) return;
+  try { await api("restart", "POST"); goodbye("Restarting… this page reloads by itself in a few seconds."); setTimeout(() => location.reload(), 15000); } catch (e) { fail(e); }
+}
+async function quitProgram() {
+  if (!confirm("Quit the program?\n\nThe ERP window closes and the program stops. Orders already entered stay in the ERP. Start it again from the desktop shortcut.")) return;
+  try { await api("quit", "POST"); goodbye("The program has stopped. You can close this window."); } catch (e) { fail(e); }
+}
+const programCard = () => h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Program"),
+    h("div", { class: "btnrow" }, h("button", { onclick: restartProgram }, "Restart program"), h("button", { class: "danger", onclick: quitProgram }, "Quit program"))),
+  h("p", { class: "note" }, h("b", {}, "Restart"), " stops the program and starts it again with the newest version (use it if something looks stuck). ",
+    h("b", {}, "Quit"), " closes the ERP window and stops the program completely. Both are refused while a batch is running: press Pause first."));
+
 // ------------------------------------------------------------------ home
 async function batchAct(id, action, ask) {
   if (ask && !confirm(ask)) return;
@@ -135,6 +150,8 @@ function home() {
   cards.push(h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Mode"),
     h("div", { class: "btnrow" }, mode, h("button", { class: s.erp_closed_pause ? "primary" : "", title: "Opens the ERP window (signed in) and carries on if the batch stopped because the window was closed", onclick: () => act(() => api("erp/open", "POST")) }, s.erp_window ? "Show ERP window" : "Open ERP"), h("button", { onclick: () => act(() => api("open-folder/inbox", "POST")) }, "Open inbox folder"), h("button", { onclick: () => act(() => api("rescan", "POST")) }, "Look for new files"))),
     h("p", { class: "note" }, "Drop PDFs into the inbox folder: " + s.inbox + ". They move into the queue straight away, one batch per drop.")));
+
+  cards.push(programCard());
 
   // waiting batches
   cards.push(h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Queue (" + queued.length + " waiting)"), h("div", { class: "btnrow" }, h("span", { class: "mut small" }, "one batch runs at a time"),
@@ -442,7 +459,7 @@ async function settings(force) {
         row("Pause between orders (seconds)", delay, "Slower is gentler on the ERP. 1 to 2 seconds is a good start."),
         row("Browser for the ERP", browser), row("Hide the browser window", hl, "Leave off until the first live order has been watched."),
         row("Most Claude calls per hour", cap, "A safety limit."))),
-    h("div", { class: "btnrow" }, h("button", { class: "primary", onclick: save }, "Save settings"), h("button", { onclick: () => { open = null; settings(true); } }, "Discard changes")), upd);
+    h("div", { class: "btnrow" }, h("button", { class: "primary", onclick: save }, "Save settings"), h("button", { onclick: () => { open = null; settings(true); } }, "Discard changes")), upd, programCard());
 }
 async function formats() {
   const root = $("#tab-formats"), fm = await api("formats");

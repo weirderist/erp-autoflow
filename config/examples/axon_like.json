@@ -2,7 +2,7 @@
  "_note": "Draft adapter for the browser ERP surveyed read-only. Copy to site/erp_adapter.json. Untested against the real ERP: run PRACTICE mode first and check every screenshot. Login is done by hand once (the browser profile keeps it); after the ERP's 15-minute idle logout the entry pauses.",
  "base_url": "{env.ERP_URL}",
  "login": {
-  "url": "{base_url}/",
+  "url": "{base_url}/Login/LoginIndex",
   "logged_in": "text=Sales Management",
   "manual": true,
   "wait_s": 300,

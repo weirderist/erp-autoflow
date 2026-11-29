@@ -120,6 +120,7 @@ def main():
             pass
         return
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    app.state.server = server                                  # the Quit button asks it to stop cleanly
     if not a.keep_running and not a.no_window:
         threading.Thread(target=watch_idle, args=(app, server), daemon=True).start()
     server.run()

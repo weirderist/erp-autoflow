@@ -176,12 +176,6 @@ def create_app(engine=None, start_threads=True):
         return {"new": eng.scan_inbox(), "reanalysed": eng.reanalyze_waiting()}
 
     # ---------------------------------------------------------------- updates
-    def _quit():
-        import os
-        eng.shutdown()                       # threads finish their step and the ERP window closes properly
-        os._exit(0)
-    app.state.quit = _quit
-
     def _restart():
         """After an update: restart.bat starts the new version, the same way the program was started (no black window from the shortcut)."""
         import os, subprocess, sys
@@ -199,14 +193,39 @@ def create_app(engine=None, start_threads=True):
             return "A batch is running: press Pause and wait until the current order is finished, then try again."
         return None
 
-    @app.post("/api/quit")
-    def quit_():
-        """Used by restart.bat: close properly, but never in the middle of an order."""
-        why = _busy()
+    def _refuse_if_busy(verb):
+        why = _busy() or ("An update is being installed." if eng.updating else None)
         if why:
-            raise HTTPException(409, why)
-        threading.Timer(0.3, app.state.quit).start()
-        return {"ok": True}
+            raise HTTPException(400, why.replace("then try again.", f"then {verb}."))
+
+    @app.post("/api/restart")
+    def restart_program():
+        """The Restart button: runs restart.bat (stops this program and starts it again with the newest code). Never while orders are being entered."""
+        import os, subprocess
+        bat = paths.CODE_ROOT / "restart.bat"
+        if os.name != "nt" or not bat.exists():
+            raise HTTPException(400, "Restart works only on the Windows PC")
+        _refuse_if_busy("restart")
+        subprocess.Popen(["cmd.exe", "/c", str(bat)], cwd=str(paths.CODE_ROOT), creationflags=0x00000010)   # new console: start.bat's window
+        return {"ok": True, "restarting": True}
+
+    @app.post("/api/quit")
+    def quit_program():
+        """The Quit button, and restart.bat: closes the ERP window and the program. Never while orders are being entered."""
+        import os
+        _refuse_if_busy("quit")
+        eng.updating = True                                 # nothing may be started while the program is closing
+
+        def stop():
+            srv = getattr(app.state, "server", None)
+            if srv is not None:
+                srv.should_exit = True                      # clean: the engine and the ERP browser are closed on the way out
+                threading.Timer(8, lambda: os._exit(0)).start()      # and if anything hangs, the process still ends
+            else:
+                eng.shutdown()
+                os._exit(0)
+        threading.Timer(0.8, stop).start()
+        return {"ok": True, "quitting": True}
 
     @app.get("/api/update")
     def update_info():
@@ -319,7 +338,7 @@ def create_app(engine=None, start_threads=True):
         erp = body.get("erp") or {}
         env = {}
         if "url" in erp:
-            env["ERP_URL"] = str(erp["url"]).strip()
+            env["ERP_URL"] = envfile.clean_address(erp["url"])
         if "user" in erp:
             env["ERP_USER"] = str(erp["user"]).strip()
         if erp.get("password"):                      # blank = keep the saved password

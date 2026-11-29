@@ -295,16 +295,15 @@ def test_restart_is_refused_while_a_batch_runs_and_closes_properly_otherwise(roo
     from erpflow.server import create_app
     eng = one_ready(root)
     app = create_app(eng, start_threads=False)
-    quits = []
-    app.state.quit = lambda: quits.append(1)
-    with TestClient(app) as c:
-        assert c.post("/api/quit").status_code == 409                       # running: never stopped under an order
+    app.state.server = type("S", (), {"should_exit": False})()
+    timers = []
+    with TestClient(app) as c, pytest.MonkeyPatch.context() as m:
+        m.setattr(threading.Timer, "start", lambda self: timers.append(self))
+        assert c.post("/api/quit").status_code == 400 and not timers          # running: never stopped under an order
         eng.batch_pause()
         assert c.post("/api/quit").status_code == 200
-        end = time.monotonic() + 5
-        while not quits and time.monotonic() < end:
-            time.sleep(0.05)
-    assert quits == [1]
+        timers[0].function()
+    assert app.state.server.should_exit is True
 
 
 def test_a_failed_update_lets_work_continue(root, monkeypatch):
@@ -389,3 +388,40 @@ def test_any_failure_while_opening_the_erp_leaves_the_order_ready(root):
     eng.adapter_factory = Broken
     eng.enter_next()
     assert the_file(eng)["status"] == "ready" and eng.run_state() == "paused" and "Open ERP" in eng.active_batch()["pause_reason"]
+
+
+# ------------------------------------------------------------------ pop-ups, the example login address, the Program card
+def test_an_unknown_browser_popup_stops_the_order(root):
+    pw = pytest.importorskip("playwright.sync_api")
+    from erpflow.erp.dsl import PlaywrightAdapter
+    a = PlaywrightAdapter()
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch()
+        a.page = b.new_page()
+        a.page.set_content("<button onclick=\"alert('Duplicate order')\">Go</button>")
+        with pytest.raises(StructuralError, match="Duplicate order") as e:
+            a._steps([{"do": "click", "selector": "button"}], {}, {"rehearsal": True, "committed": False, "abort": None, "vars": {}}, check_commit=False)
+        assert e.value.ask_person
+        b.close()
+
+
+class PopsUp(Adapter):
+    def enter(self, *a, **kw):
+        e = StructuralError("a pop-up")
+        e.ask_person = True
+        raise e
+
+
+def test_after_a_popup_the_order_waits_for_a_person(root):
+    eng = one_ready(root)
+    eng.adapter_factory = PopsUp
+    eng.enter_next()
+    assert the_file(eng)["status"] == "needs_review" and eng.run_state() == "paused"
+
+
+def test_the_example_login_address_and_the_program_card():
+    examples = [json.loads(f.read_text(encoding="utf-8")) for f in (paths.CODE_ROOT / "config" / "examples").glob("*.json")]
+    logins = [c["login"] for c in examples if c.get("base_url") == "{env.ERP_URL}"]       # the examples meant for a real ERP address
+    assert logins and all(x["url"] == "{base_url}/Login/LoginIndex" and x["manual"] is True for x in logins)
+    js = (paths.WEB / "app.js").read_text(encoding="utf-8")
+    assert js.count("programCard()") == 2 and "confirm(\"Restart" in js and "confirm(\"Quit" in js

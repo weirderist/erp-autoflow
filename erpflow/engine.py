@@ -1456,6 +1456,9 @@ class Engine:
             if committed:
                 self.db.set_file(fid, "needs_review", reason=f"ERP problem AFTER Save: " + self._saved_note(fid, len(values["lines"])) +
                                  f"Check the ERP for this order, then approve to enter only what is missing. {e}")
+            elif getattr(e, "ask_person", False):                      # a pop-up: a person reads it first, nothing is retried by itself
+                self.db.set_file(fid, "needs_review", reason=f"{e}. Nothing was saved. Read the message in the ERP: if it is harmless, press "
+                                 "Approve to try again; if not, press Skip this file.")
             elif self.db.one("SELECT COUNT(*) n FROM entries WHERE file_id=? AND ok=0 AND mode=?", (fid, rec["mode"]))["n"] <= 2:
                 # nothing was saved (network blip, slow page): the file goes back to ready and is tried again when the person presses Resume
                 self.db.set_file(fid, "ready", reason="nothing was saved; it will be tried again when you press Resume (details in the Activity log)")

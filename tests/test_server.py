@@ -56,3 +56,41 @@ def test_other_websites_and_hosts_are_refused(root):
     r = c.post("/api/mode", json={"rehearsal": False, "confirm": True}, headers={"origin": "http://evil.example.com"})
     assert r.status_code == 403                                                                        # a web page on another site cannot press buttons
     assert c.post("/api/mode", json={"rehearsal": True}, headers={"origin": "http://127.0.0.1:8765"}).status_code == 200
+
+
+def test_restart_runs_restart_bat_only_when_nothing_is_running(root, monkeypatch):
+    import os
+    import subprocess
+    from fastapi.testclient import TestClient
+    from erpflow.server import create_app
+    from test_engine import StubClaude, make_engine
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(os, "name", "nt")
+    eng = make_engine(root, StubClaude())
+    with TestClient(create_app(eng, start_threads=False)) as c:
+        assert c.post("/api/restart").status_code == 200 and calls and calls[0][0][1] == "/c" and calls[0][0][2].endswith("restart.bat")
+        calls.clear()
+        monkeypatch.setattr(eng, "run_state", lambda: "running")
+        r = c.post("/api/restart")
+        assert r.status_code == 400 and "restart" in r.json()["detail"] and not calls
+
+
+def test_quit_stops_the_program_cleanly_and_is_refused_while_running(root, monkeypatch):
+    import threading
+    from fastapi.testclient import TestClient
+    from erpflow.server import create_app
+    from test_engine import StubClaude, make_engine
+    eng = make_engine(root, StubClaude())
+    app = create_app(eng, start_threads=False)
+    app.state.server = type("S", (), {"should_exit": False})()
+    timers = []
+    monkeypatch.setattr(threading.Timer, "start", lambda self: timers.append(self))
+    with TestClient(app) as c:
+        monkeypatch.setattr(eng, "run_state", lambda: "running")
+        r = c.post("/api/quit")
+        assert r.status_code == 400 and "quit" in r.json()["detail"] and not timers
+        monkeypatch.setattr(eng, "run_state", lambda: "idle")
+        assert c.post("/api/quit").json()["quitting"] is True and len(timers) == 1
+        timers[0].function()                                        # what happens 0.8 s later
+        assert app.state.server.should_exit is True

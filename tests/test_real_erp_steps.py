@@ -112,7 +112,28 @@ def test_manual_login_passes_when_already_signed_in_and_stops_when_not(root):
         b = p.chromium.launch(); a.page = b.new_page(); a.page.set_default_timeout(2000)
         a.cfg["login"] = {"url": "data:text/html,<p>Sales Management</p>", "logged_in": "text=Sales Management", "manual": True, "wait_s": 1}
         a._login()
+        a.page.goto("data:text/html,<p>Please log in</p>")
         a.cfg["login"]["url"] = "data:text/html,<p>Please log in</p>"
         with pytest.raises(StructuralError, match="not signed in"):
             a._login()
         b.close()
+
+
+def test_signed_in_pages_do_not_reopen_the_login_page(root):
+    """Opening the login page can sign the person out: when the page already shows the signed-in marker, nothing is navigated."""
+    a = PlaywrightAdapter()
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch(); a.page = b.new_page(); a.page.set_default_timeout(2000)
+        a.page.goto("data:text/html,<p>Sales Management</p>")
+        a.cfg["login"] = {"url": "data:text/html,<p>LOGIN PAGE</p>", "logged_in": "text=Sales Management", "manual": True, "wait_s": 1}
+        a._login()
+        assert "Sales Management" in a.page.content() and "LOGIN PAGE" not in a.page.content()
+        b.close()
+
+
+def test_the_erp_address_is_saved_as_server_only():
+    from erpflow.envfile import clean_address
+    assert clean_address("http://erp.example.org:8080/Login/LoginIndex") == "http://erp.example.org:8080"
+    assert clean_address("http://erp.example.org:8080/") == "http://erp.example.org:8080"
+    assert clean_address(" erp.example.org:8080 ") == "http://erp.example.org:8080"
+    assert clean_address("") == ""
