@@ -14,6 +14,7 @@ DEFAULTS = {
     "inbox_dir": "",           # "" = the inbox folder inside the project; or a full path such as C:\\Users\\Name\\Desktop\\ERP Inbox
     "local_draft": True,       # draft the recipe of a plainly laid out text PDF without Claude (proved on the sample, still approved by a person)
     "learn_rules": True,       # remember the shape of code-like values (PO number ...) per format
+    "learn_values": True,      # Claude works out Order Unit / Description / Certification rules from what people typed (checked by the PC)
     "rule_min_files": 5,       # a shape becomes a rule after this many files, all with the same single shape
     "batch_gap_seconds": 60,   # PDFs arriving within this many seconds of the previous one join the same waiting batch
     # format matching (fraction of the format's fixed labels found in the PDF)
@@ -27,6 +28,8 @@ DEFAULTS = {
         "binary": "claude",
         "model": "sonnet",
         "effort": "medium",
+        "learn_model": "opus",         # the model that works out rules from what people typed (rare, small request)
+        "learn_effort": "high",
         "max_calls_per_hour": 8,
         "timeout_s": 300,
         "max_pages_in_prompt": 3,

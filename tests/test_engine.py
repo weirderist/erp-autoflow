@@ -44,13 +44,13 @@ def test_full_flow(root, monkeypatch):
     monkeypatch.setattr(time, "time", lambda t=time.time: t() + 5)    # files count as "finished copying"
     truth = drop([("a1.pdf", "acme", 1, 12, False), ("a2.pdf", "acme", 2, 45, False), ("n1.pdf", "northwind", 3, 14, False),
                   ("n2.pdf", "northwind", 4, 50, False), ("s1.pdf", "acme", 5, 10, True)])
-    stub = StubClaude(); stub.disagree = True
+    stub = StubClaude()
     eng = make_engine(root, stub)
     settle(eng)
     st = eng.db.counts_by_status()
     assert st == {"needs_format": 5}, st
     props = eng.db.all("SELECT * FROM proposals ORDER BY id")
-    assert len(props) == 3 and all(p["kind"] == "new" and p["agents_needed"] == 2 for p in props)     # acme-text, northwind-text, acme-scan
+    assert len(props) == 3 and all(p["kind"] == "new" and p["agents_needed"] == 1 for p in props)     # acme-text, northwind-text, acme-scan
     assert len(eng.db.all("SELECT * FROM clusters")) == 3
 
     # nothing is asked of Claude until the queue is running
@@ -60,9 +60,7 @@ def test_full_flow(root, monkeypatch):
         eng.process_proposals()
     props = {p["id"]: p for p in eng.db.all("SELECT * FROM proposals")}
     assert all(p["status"] == "awaiting_approval" for p in props.values()), [p["status"] for p in props.values()]
-    assert len(stub.calls) == 6                                        # 3 formats x 2 agents
-    reports = [json.loads(p["report_json"]) for p in props.values()]
-    assert sum(1 for r in reports if r["diffs"]) == 3 and any("terms" in d for d in reports[0]["diffs"])   # disagreement is surfaced
+    assert len(stub.calls) == 3                                        # 3 formats x 1 agent
 
     # a person approves each format (sizes of the scan confirmed by hand, not learned from the OCR misread)
     for pid, p in props.items():
@@ -188,8 +186,6 @@ def test_paste_mode_and_bad_reply(root, monkeypatch):
         eng.paste_reply(p["id"], "a", "Sure, here is the recipe!")
     good = json.dumps(fixture_draft("acme").model_dump())
     eng.paste_reply(p["id"], "a", "```json\n" + good + "\n```")
-    assert eng.db.one("SELECT status FROM proposals")["status"] == "needs_paste"      # 2 agents needed: second reply still missing
-    eng.paste_reply(p["id"], "b", good)
     assert eng.db.one("SELECT status FROM proposals")["status"] == "awaiting_approval"
 
 

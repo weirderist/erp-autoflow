@@ -189,7 +189,7 @@ async function check(force) {
   if (!open) root.replaceChildren(...parts);
 }
 function proposalCard(p) {
-  const kind = { new: "New buyer format", variant: "Changed layout (variant of " + p.base_format + ")", repair: "Repair of " + p.base_format }[p.kind] || p.kind;
+  const kind = { new: "New buyer format", study: "Format learned from the order you entered by hand", variant: "Changed layout (variant of " + p.base_format + ")", repair: "Repair of " + p.base_format }[p.kind] || p.kind;
   const card = h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, kind + " · request #" + p.id), h("span", { class: "mut small" }, p.waiting_files + " file(s) waiting")));
   const src = p.sample ? p.sample.name + " (" + p.sample.source_type + ", " + p.sample.pages + " page(s))" : "";
   if (p.status === "awaiting_approval") {
@@ -199,6 +199,7 @@ function proposalCard(p) {
   } else {
     card.append(h("p", { class: "mut" }, (p.status === "running" ? "Claude is working on it…" : "Waiting for its turn") + (p.error ? " (" + p.error + ")" : "")));
   }
+  if (p.status !== "awaiting_approval") card.append(h("button", { class: "sm", onclick: () => { if (confirm("Do not wait for Claude: you will enter the first order of this layout by hand on the review screen (not in the ERP).")) act(() => api("proposals/" + p.id + "/reject", "POST")); } }, "Enter it by hand instead"));
   return card;
 }
 function table(rows, cols) {
@@ -227,6 +228,7 @@ async function openProposal(pid) {
   const sizes = h("input", { type: "text", id: "sizes", style: "width:100%", value: sizeNames(first).join(", ") });
   const diffs = (p.report && p.report.diffs) || [];
   const probs = (p.report && p.report.problems) || {};
+  const keyDiffs = (p.report && p.report.key_diffs) || [];
   const pickers = two ? h("div", { class: "seg" }, ["a", "b"].map(s => h("label", { class: "chk" }, h("input", { type: "radio", name: "ch", checked: s === "a", onchange: () => choice = s }), "Use reading " + s.toUpperCase()))) : null;
   const probView = Object.entries(probs).flatMap(([slot, l]) => l.map(m => h("div", { class: "prob data" }, (two ? "Reading " + slot.toUpperCase() + ": " : "") + m)));
   root.replaceChildren(back, h("div", { class: "split" },
@@ -235,7 +237,7 @@ async function openProposal(pid) {
       h("div", { class: "card" }, h("div", { class: "card-t" }, "Is this read correctly?"),
         h("p", { class: "mut small" }, "Compare the values below with the PDF on the left. Approving teaches the program this layout; every later file of this buyer is then read automatically."),
         p.local ? h("p", { class: "note" }, "Read by the built-in reader: Claude was not used for this format. The reading was already checked (sizes add up, totals match).") : null,
-        probView, two ? h("p", { class: "note" }, diffs.length ? "The two readings DISAGREE on " + diffs.length + " value(s): " + diffs.slice(0, 8).join("; ") : "The two independent readings agree.") : null,
+        probView, p.kind === "study" ? h("p", { class: "note" }, keyDiffs.length ? "This format does NOT reproduce what you typed: " + keyDiffs.join("; ") : "This format reproduces exactly what you typed.") : null, two ? h("p", { class: "note" }, diffs.length ? "The two readings DISAGREE on " + diffs.length + " value(s): " + diffs.slice(0, 8).join("; ") : "The two independent readings agree.") : null,
         pickers),
       h("div", { class: "card" }, h("div", { class: "card-t" }, two ? "Reading A" : "Values read"), valuesView(p.values_a)),
       two ? h("div", { class: "card" }, h("div", { class: "card-t" }, "Reading B"), valuesView(p.values_b)) : null,
@@ -245,7 +247,7 @@ async function openProposal(pid) {
           h("button", { class: "primary", onclick: () => act(async () => {
             await api("proposals/" + pid + "/approve", "POST", { choice, buyer: buyer.value, sizes: sizes.value.split(",").map(x => x.trim()).filter(Boolean) });
             open = null; }) }, "Approve this format"),
-          h("button", { onclick: () => { if (confirm("Reject this reading? Files of this layout stay on hold.")) act(async () => { await api("proposals/" + pid + "/reject", "POST"); open = null; }); } }, "Reject")))))); 
+          h("button", { onclick: () => { if (confirm(p.kind === "study" ? "This format is wrong. The waiting files of this layout will be entered by hand on the review screen (not in the ERP). Continue?" : "This format is wrong. You will enter the first order of this layout by hand on the review screen (not in the ERP): the program types it into the ERP for you and learns the layout from what you typed. Continue?")) act(async () => { await api("proposals/" + pid + "/reject", "POST"); open = null; }); } }, "This format is wrong: I will enter it by hand")))))); 
 }
 function sizeNames(ex) { const seen = []; for (const L of (ex && ex.lines) || []) for (const k of Object.keys(L.sizes || {})) if (!seen.includes(k)) seen.push(k); return seen; }
 function pasteView(p, root, back) {
@@ -270,20 +272,34 @@ async function openFile(fid) {
   const lowc = new Set((ex.low_conf || []).map(String));
   const hdr = {}, lineKeys = [];
   for (const k of Object.keys(ex.header || {})) hdr[k] = ex.header[k];
+  for (const k of ex.line_keys || []) if (!lineKeys.includes(k)) lineKeys.push(k);
   for (const L of ex.lines) for (const k of Object.keys(L)) if (k !== "_page" && k !== "sizes" && !lineKeys.includes(k)) lineKeys.push(k);
   const hIn = {};
   const header = h("div", { class: "grid3" }, Object.keys(hdr).map(k => {
     hIn[k] = h("input", { type: "text", value: hdr[k] == null ? "" : String(hdr[k]), class: flagged.has("header." + k) ? "flag" : "" });
     return h("div", { class: "lbl" }, h("label", {}, k), hIn[k]);
   }));
-  const missing = (ex.missing || []).filter(k => !(k in hdr));
+  const EXTRA = { unit_label: "Order Unit (empty = PCS)", description: "Description (empty = none)", certification: "Certification (empty = none)" };
+  Object.entries(EXTRA).forEach(([k, label]) => {                                  // details the program cannot always fill: the person may; the program learns from it
+    if (k in hIn) return;
+    hIn[k] = h("input", { type: "text", value: "", placeholder: "type here if needed" });
+    header.append(h("div", { class: "lbl" }, h("label", {}, label), hIn[k]));
+  });
+  const missing = (ex.missing || []).filter(k => !(k in hdr) && !(k in EXTRA));
   missing.forEach(k => { hIn[k] = h("input", { type: "text", value: "", class: "flag" }); header.append(h("div", { class: "lbl" }, h("label", {}, k + " (not found)"), hIn[k])); });
-  const rows = ex.lines.map((L, i) => ({ L, i, cells: {}, sz: h("input", { type: "text", value: sizesText(L.sizes), class: flagged.has("lines[" + i + "].qty") || flagged.has("lines[" + i + "].sizes") ? "flag" : "" }) }));
-  const grid = h("div", { class: "tw tall edit" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "l" }, "Pg"), lineKeys.map(k => h("th", { class: "l" }, k)), h("th", { class: "l" }, "sizes"))),
-    h("tbody", {}, rows.map(r => h("tr", {}, h("td", {}, r.L._page || ""), lineKeys.map(k => {
-      r.cells[k] = h("input", { type: "text", value: r.L[k] == null ? "" : String(r.L[k]), class: flagged.has("lines[" + r.i + "]." + k) ? "flag" : "" });
+  const rows = [];
+  const mkRow = (L, i) => {
+    const r = { L, i, cells: {}, sz: h("input", { type: "text", value: sizesText(L.sizes), class: flagged.has("lines[" + i + "].qty") || flagged.has("lines[" + i + "].sizes") ? "flag" : "" }) };
+    r.tr = h("tr", {}, h("td", {}, L._page || ""), lineKeys.map(k => {
+      r.cells[k] = h("input", { type: "text", value: L[k] == null ? "" : String(L[k]), class: flagged.has("lines[" + i + "]." + k) ? "flag" : "" });
       return h("td", {}, r.cells[k]);
-    }), h("td", {}, r.sz))))));
+    }), h("td", {}, r.sz));
+    return r;
+  };
+  ex.lines.forEach((L, i) => rows.push(mkRow(L, i)));
+  const tbody = h("tbody", {}, rows.map(r => r.tr));
+  const grid = h("div", { class: "tw tall edit" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", { class: "l" }, "Pg"), lineKeys.map(k => h("th", { class: "l" }, k)), h("th", { class: "l" }, "sizes"))), tbody));
+  const addLine = ex.manual ? h("button", { class: "sm", onclick: () => { const r = mkRow({ _page: 1, sizes: {} }, rows.length); rows.push(r); tbody.append(r.tr); } }, "Add line") : null;
   const NUM = { qty: "int", unit_price: "num", line_total: "num" };
   function gather() {
     const header = {}; for (const [k, i] of Object.entries(hIn)) if (i.value.trim() !== "") header[k] = i.value.trim();
@@ -315,7 +331,9 @@ async function openFile(fid) {
       h("div", { class: "stack" },
         h("div", { class: "card" }, h("div", { class: "card-t" }, f.name), h("p", { class: "mut small" }, (f.buyer || "") + " · " + STATUS_TEXT[f.status] + (f.reason ? ": " + f.reason : "")), probBox,
           lowc.size ? h("p", { class: "note" }, "Some values came from a scan with low confidence: check them against the PDF.") : null),
-        h("div", { class: "card edit" }, h("div", { class: "card-t" }, "Header"), header, h("div", { class: "card-t mt" }, "Lines (sizes as  S:12, M:24)"), grid),
+        ex.manual ? h("div", { class: "card" }, h("div", { class: "card-t" }, "Enter this order by hand here, not in the ERP"),
+          h("p", { class: "mut small" }, "Type the values from the PDF into the boxes below and press approve. The program enters the order into the ERP for you and learns this layout from what you typed, so similar orders need no typing. Typing it in the ERP yourself teaches the program nothing; if you already did, press 'Skip this file'.")) : null,
+        h("div", { class: "card edit" }, h("div", { class: "card-t" }, "Header"), header, h("div", { class: "card-t mt" }, "Lines (sizes as  S:12, M:24)"), grid, addLine),
         h("div", { class: "card" }, msg, h("div", { class: "btnrow" },
           h("button", { class: "primary", onclick: () => act(() => send("approve", false)) }, "Values are correct: approve"),
           hard ? null : h("button", { onclick: () => { if (confirm("I have checked every value against the PDF and want to enter it despite the warnings.")) act(() => send("approve", true)); } }, "Approve anyway"),

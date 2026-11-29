@@ -101,11 +101,14 @@ def apply(header, lines, cfg=None, top_text="", hashes=()):
         raise MappingError("the order quantity is zero")
     h["order_qty"] = total
     d = cfg.get("defaults", {})
-    hint = cfg.get("pack_hint_regex")
+    preset = str(h.get("unit_label") or "").strip()        # typed by a person on the review screen, or set by a rule they approved: it wins
+    hint = None if preset else cfg.get("pack_hint_regex")
     if hint and any(re.search(hint, str(x.get("colour") or "")) for x in L) and not h.get("pack"):
         raise MappingError("the colour text looks like a multi-pack (two colours joined by a hyphen): check the Order Unit by hand")
     pack = h.get("pack") or next((x.get("pack") for x in L if x.get("pack")), None)
-    if _flag(pack) and str(pack) != "1":
+    if preset:
+        unit = preset
+    elif _flag(pack) and str(pack) != "1":
         fmt = cfg.get("units", {}).get("pack_format")
         if not fmt:
             raise MappingError("this is a pack order and the Order Unit for packs is not set up: choose it on the review screen")

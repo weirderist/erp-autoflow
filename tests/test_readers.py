@@ -174,23 +174,21 @@ def test_title_not_on_the_first_line_and_thousands_in_row_quantity():
     assert ex["lines"][0]["sizes"] == {"38": 1200, "40": 800}, ex["warnings"]
 
 
-def test_unreadable_builtin_sheets_go_to_a_person_never_to_a_model_repair(root, monkeypatch):
+def test_unreadable_builtin_sheets_go_to_claude_as_a_new_format_request(root, monkeypatch):
     from erpflow.db import DB
     from erpflow.engine import Engine
     from test_engine import StubClaude
 
     eng = Engine(db=DB(), claude_runner=StubClaude())
-    asked = []
-    monkeypatch.setattr(Engine, "_to_cluster", lambda self, *a, **k: asked.append(k))
     head = _head()
     head[2] = "NOT A NUMBER"
     d = _doc(head + _block(), _foot(po="x"))
     monkeypatch.setattr(Engine, "_load", lambda self, f: d)
-    for i in range(3):
-        pdf = root / f"bad{i}.pdf"
-        pdf.write_bytes(b"%PDF-1.4 stub")
-        fid = eng.db.insert("files", status="new", path=str(pdf), name=pdf.name, sha256=f"b{i}", size=10, first_seen=0, updated=0, batch_id=None)
-        eng.analyze_file(fid)
-        f = eng.db.one("SELECT * FROM files WHERE id=?", (fid,))
-        assert f["status"] == "needs_review" and "built-in reader" in f["reason"]
-    assert not asked
+    pdf = root / "bad.pdf"
+    pdf.write_bytes(b"%PDF-1.4 stub")
+    fid = eng.db.insert("files", status="new", path=str(pdf), name=pdf.name, sha256="b1", size=10, first_seen=0, updated=0, batch_id=None)
+    eng.analyze_file(fid)
+    f = eng.db.one("SELECT * FROM files WHERE id=?", (fid,))
+    assert f["status"] == "needs_format" and "built-in reader" in f["reason"]
+    (p,) = eng.db.all("SELECT * FROM proposals")
+    assert p["kind"] == "new" and p["agents_needed"] == 1 and p["status"] == "waiting"

@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS claude_calls(
 CREATE TABLE IF NOT EXISTS events(
  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, level TEXT, file_id INTEGER, msg TEXT);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS hand_values(
+ file_id INTEGER, field TEXT, value TEXT, evidence TEXT, brand TEXT, ts REAL, PRIMARY KEY(file_id, field));
+CREATE TABLE IF NOT EXISTS learned_rules(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, field TEXT, brand TEXT, kind TEXT, trigger TEXT, value TEXT, support INTEGER, against INTEGER,
+ examples_json TEXT, status TEXT DEFAULT 'proposed', created REAL);
 CREATE TABLE IF NOT EXISTS line_commits(
  file_id INTEGER, line_no INTEGER, state TEXT, ts REAL, PRIMARY KEY(file_id, line_no));
 """

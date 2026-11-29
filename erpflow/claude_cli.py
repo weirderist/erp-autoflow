@@ -55,8 +55,8 @@ class BadReply(ClaudeError):
 
 
 # ------------------------------------------------------------------ the request text
-def build_request(kind, doc, existing=None, problems=None):
-    """-> (system_prompt, user_prompt). kind: new | variant | repair."""
+def build_request(kind, doc, existing=None, problems=None, answer=None):
+    """-> (system_prompt, user_prompt). kind: new | variant | repair | study (answer = what a person typed for this very document)."""
     cfg = settings.load()
     fields = settings.erp_fields()
     head = ", ".join(fields.get("header", {})) or "po_number, po_date, ship_date, terms, ship_to"
@@ -96,6 +96,11 @@ def build_request(kind, doc, existing=None, problems=None):
         p += ["", "AN EXISTING RECIPE FOR A SIMILAR TEMPLATE (adjust it to the page below; keep what still fits):",
               mask.mask_text(json.dumps({**existing.model_dump(include=set(RecipeDraft.model_fields)), "buyer": "[X]"}, separators=(",", ":")),
                              extra=(existing.buyer,))]       # the saved recipe holds the real buyer name and heading words: hide them like the page text
+    if kind == "study" and answer:
+        typed = mask.mask_text(re.sub(r"\d", "9", json.dumps(answer, ensure_ascii=False, separators=(",", ":"))))
+        p += ["", "A PERSON TYPED THE CORRECT VALUES FOR THIS VERY DOCUMENT BY HAND (digits are shown as 9 and names hidden, like the page text). "
+              "An earlier recipe for this layout was wrong. Write a recipe that makes the program read exactly these values (same number of "
+              "lines, same sizes per line) from the page below:", typed]
     if kind == "repair" and problems:
         p += ["", "THE EXISTING RECIPE FAILED ON THIS DOCUMENT WITH:"] + [f"- {x}" for x in problems[:8]]
     hints = settings.resolve("config/claude_hints.md")
@@ -174,19 +179,42 @@ def _child_env():
     return env
 
 
-def command(cfg, schema=None):
+def command(cfg, schema=None, system=SYSTEM, model=None, effort=None):
     schema = json.dumps(schema or draft_schema(), separators=(",", ":"))
     paths.CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
     empty_mcp = paths.CLAUDE_CWD / "no_mcp.json"
     empty_mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
-    return [find_binary(), "-p", "--model", cfg["model"], "--effort", cfg["effort"],
-            "--output-format", "json", "--json-schema", schema, "--system-prompt", SYSTEM,
+    return [find_binary(), "-p", "--model", model or cfg["model"], "--effort", effort or cfg["effort"],
+            "--output-format", "json", "--json-schema", schema, "--system-prompt", system,
             "--tools", "", "--strict-mcp-config", "--mcp-config", str(empty_mcp),
             "--disable-slash-commands", "--no-session-persistence"]
 
 
 def run_claude(db, system, prompt, kind="new", proposal_id=None):
     """One `claude -p` call -> RecipeDraft. Logs usage. Raises ClaudeUnavailable / ClaudeCapped / BadReply."""
+    return _call(db, system, prompt, kind, proposal_id, lambda obj: draft_from_obj(obj["structured_output"]) if obj.get("structured_output")
+                 else parse_reply(str(obj.get("result") or "")))
+
+
+def ask_json(db, system, prompt, schema, kind="learn"):
+    """One `claude -p` call that must answer with a JSON object of `schema` -> dict. Same limits, logging and safety flags as above;
+    uses the stronger model / effort of the settings (claude.learn_model, claude.learn_effort)."""
+    cfg = settings.load()["claude"]
+
+    def parse(obj):
+        so = obj.get("structured_output")
+        if isinstance(so, dict):
+            return so
+        t = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(obj.get("result") or "").strip(), flags=re.S)
+        try:
+            data = json.loads(t[t.index("{"):t.rindex("}") + 1])
+        except ValueError:
+            raise BadReply("the reply was not a JSON object")
+        return data
+    return _call(db, system, prompt, kind, None, parse, schema=schema, model=cfg.get("learn_model"), effort=cfg.get("learn_effort"))
+
+
+def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None, effort=None):
     cfg = settings.load()["claude"]
     if not find_binary():
         raise ClaudeUnavailable("Claude Code is not installed on this PC (command 'claude' not found)")
@@ -199,7 +227,7 @@ def run_claude(db, system, prompt, kind="new", proposal_id=None):
         raise ClaudeCapped(f"hourly cap of {cfg['max_calls_per_hour']} Claude calls reached", oldest + 3600)
 
     paths.CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
-    cmd = command(cfg)
+    cmd = command(cfg, schema, system, model, effort)
     t0 = time.time()
     rec = dict(ts=t0, proposal_id=proposal_id, kind=kind, ok=0, input_tokens=0, output_tokens=0, cache_read=0,
                cache_write=0, cost_usd=0.0, seconds=0.0, error=None)
@@ -237,8 +265,7 @@ def run_claude(db, system, prompt, kind="new", proposal_id=None):
             raise ClaudeCapped("Claude usage limit reached: " + msg[:200], until)
         raise ClaudeError("claude failed: " + msg[:300])
     try:
-        so = obj.get("structured_output")
-        draft = draft_from_obj(so) if so else parse_reply(str(obj.get("result") or ""))
+        draft = parse(obj)
     except BadReply as e:
         rec.update(error=str(e))
         db.insert("claude_calls", **rec)

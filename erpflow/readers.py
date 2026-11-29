@@ -20,7 +20,7 @@ from .extract import parse_date, parse_number
 from .pdfread import norm
 
 PO_SHEET_ID = "builtin-po-sheet"
-READER_VERSION = 3          # raise when the reader changes: waiting files read by an older version are read again
+READER_VERSION = 4          # raise when the reader changes: waiting files read by an older version are read again
 
 DATE_FORMATS = ["%d-%m-%Y", "%d.%m.%Y", "%d/%m/%Y"]
 _DATE = r"\d{2}[-./]\d{2}[-./]\d{4}"
@@ -210,8 +210,12 @@ def read_po_sheet(doc):
 
     # ---- colour blocks
     blocks, cur, in_sizes, pending_article, want_article = [], None, False, None, False
+    ev, collecting = [], False                             # the item text of every colour block: what rules learned from people are matched against
     for pg, t in lines:
         nt = norm_text(t)
+        if collecting and not in_sizes and "unit price" not in nt and not ("item group" in nt and "supplier item specification" in nt) \
+                and not ("item no" in nt and "item specification" in nt):
+            ev.append(t)
         if want_article:                                   # the row under "Item no. item specification ...": its first token is the article number
             want_article = False
             ma = re.match(r"\s*(\d{5,8})\b", t)
@@ -219,6 +223,7 @@ def read_po_sheet(doc):
             continue
         if "item no" in nt and "item specification" in nt and "item group" not in nt:
             want_article = True
+            collecting = True
             continue
         if "item group" in nt and "supplier item specification" in nt:
             cur = {"page": pg, "article": pending_article, "style_text": None, "sizes": {}, "prices": {}, "cur": set(), "total": None, "rows": 0}
@@ -239,6 +244,7 @@ def read_po_sheet(doc):
             continue
         if cur is not None and "unit price" in nt and "quantity" in nt and "cur" in nt.split():
             in_sizes = True
+            collecting = False
             out["table_found"] = True
             continue
         mt = _TOTAL_QTY.search(t)
@@ -325,7 +331,23 @@ def read_po_sheet(doc):
     if n_items is not None and n_items != len(blocks):
         warn.append(f"lines: the document says {n_items} item(s) but {len(blocks)} colour block(s) were read")
     out["header"] = {k: v for k, v in h.items()}
+    out["evidence"] = {"text": " | ".join(ev)[:6000], "kind": title}
     return out
+
+
+_PACK_HINT = re.compile(r"\b(?:\d+\s*[- ]?\s*(?:er\s*)?pack\w*|pack(?:s|ung|ungen)?\b|doppelpack|multipack|\d+\s*[- ]?\s*er\b|set of \d+|"
+                        r"\d+\s*(?:pcs|st[uü]ck|stk)\.?\s*(?:set|pack\w*))", re.I)
+
+
+def pack_warning(ex):
+    """The item text talks about a pack or set and nobody has set the Order Unit: a person must say what to enter (and the program learns from it)."""
+    h = ex.get("header") or {}
+    if str(h.get("unit_label") or "").strip():
+        return
+    m = _PACK_HINT.search((ex.get("evidence") or {}).get("text") or "")
+    if m:
+        ex.setdefault("warnings", []).append(
+            f"header.unit_label: the item text mentions a pack or set (\"{m.group(0)}\"): fill in the Order Unit (leave empty for PCS), the program learns from it")
 
 
 def try_read(doc):
@@ -337,3 +359,53 @@ def try_read(doc):
     except Exception:
         return None            # a reader bug must never stop a file: it falls back to the normal path
     return None
+
+
+# ------------------------------------------------------------------ several orders in one PDF
+def split_plan(doc):
+    """A PDF that holds several purchase orders one after another (each order is 2+ pages, and every page repeats the PO number under
+    its 'PO Number' label). -> [(po_number, first_page, last_page)] counting pages from 1, or None when the PDF is one order or the
+    pages cannot be assigned safely."""
+    if not recognises(doc):
+        return None
+    lines = _lines(doc)
+    segs = []
+    for pg in doc.pages:
+        cands = set(_po_numbers(lines, pg.n))
+        if len(cands) > 1:
+            return None                              # two numbers on one page: not safe to cut
+        po = next(iter(cands)) if cands else None
+        if po and segs and segs[-1][0] == po:
+            segs[-1][2] = pg.n
+        elif po:
+            segs.append([po, pg.n, pg.n])
+        elif segs:
+            segs[-1][2] = pg.n                       # a continuation page without a number belongs to the order before it
+        else:
+            segs.append([None, pg.n, pg.n])          # leading page(s) without a number: joined to the first order below
+    if segs and segs[0][0] is None:
+        if len(segs) < 2:
+            return None
+        segs[1][1] = segs[0][1]
+        segs = segs[1:]
+    pos = [x[0] for x in segs]
+    if len(segs) < 2 or len(set(pos)) != len(pos):
+        return None                                  # one order, or the same PO twice (not contiguous): leave the file whole
+    return [tuple(x) for x in segs]
+
+
+def write_parts(src_path, plan, out_paths):
+    """Write each (po, first, last) page range of src_path to its own PDF."""
+    import pypdfium2 as pdfium
+
+    src = pdfium.PdfDocument(str(src_path))
+    try:
+        for (po, a, b), out in zip(plan, out_paths):
+            new = pdfium.PdfDocument.new()
+            try:
+                new.import_pages(src, list(range(a - 1, b)))
+                new.save(str(out))
+            finally:
+                new.close()
+    finally:
+        src.close()

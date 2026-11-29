@@ -23,6 +23,7 @@ mid-entry when the program died goes to review (the ERP may already hold it).
 """
 import datetime as dt
 import json
+import re
 import logging
 import os
 import shutil
@@ -31,7 +32,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import updater, claude_cli, extract as X, fingerprint, localdraft, mapping, paths, pdfread, readers, recipe, rules, settings, validate as V
+from . import updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, settings, validate as V
 from .db import DB
 from .erp import Aborted, ERPError, OrderNotFound, Stopped, make_adapter
 from .erp.base import compare_values
@@ -40,6 +41,9 @@ log = logging.getLogger("erpflow")
 ACTIVE_BATCH = ("running", "paused", "stopped")
 OPEN_FILE = ("new", "ready", "entering", "needs_format", "needs_review", "failed")      # a batch is complete when no file is in these
 ACTIVE_PROPOSAL = ("waiting", "running", "needs_paste", "awaiting_approval")
+MANUAL_HELP = ("ENTER THIS ORDER BY HAND ON THIS SCREEN (not in the ERP). Type the values in the boxes (use 'Add line' for more lines) and press approve: "
+               "the program then enters the order into the ERP for you and learns this layout from what you typed, so the next ones of this kind need no typing. "
+               "Typing it directly in the ERP teaches the program nothing; if you already did, press 'Skip this file'.")
 
 
 FIRST_REVIEW = "new format"
@@ -331,6 +335,11 @@ class Engine:
                 continue
             now = time.time()
             bid = bid or self._batch_for_new_file(now)
+            made = self._split_batch_pdf(p, sha, bid, now)
+            if made is not None:                             # one PDF held several orders: each is now its own file in the queue
+                n += made
+                self.db.update("batches", bid, last_added=now)
+                continue
             dest = paths.QUEUE / bid / p.name
             k = 2
             while dest.exists():
@@ -355,6 +364,48 @@ class Engine:
                 n += 1
             self.db.update("batches", bid, last_added=now)
         return n
+
+    def _split_batch_pdf(self, p, sha, bid, now):
+        """A PDF holding several orders is cut into one PDF per order (named <name>-<PO>.pdf) in the queue, and the original is kept in
+        archive/split. -> number of files made, or None when it is a normal single-order PDF (or could not be cut safely: then it stays whole)."""
+        if not settings.load().get("builtin_readers", True):
+            return None
+        made_paths = []
+        try:
+            plan = readers.split_plan(pdfread.load_doc(p, sha))
+            if not plan:
+                return None
+            outs = []
+            for po, a, b in plan:
+                out = paths.QUEUE / bid / f"{p.stem}-{po}.pdf"
+                k = 2
+                while out.exists() or out in outs:
+                    out = out.with_name(f"{p.stem}-{po}_{k}.pdf")
+                    k += 1
+                outs.append(out)
+            readers.write_parts(p, plan, outs)
+            made_paths = outs
+            keep = paths.ARCHIVE / "split"
+            keep.mkdir(parents=True, exist_ok=True)
+            _safe_move(p, keep / f"{int(now)}-{p.name}")
+        except Exception as e:                               # anything unexpected: undo, and let the file go through whole (the reader will flag it)
+            for q in made_paths:
+                q.unlink(missing_ok=True)
+            if made_paths:
+                self.db.event("warn", f"{p.name}: could not be split into orders ({type(e).__name__}: {e}); left whole")
+            return None
+        made = 0
+        for (po, a, b), out in zip(plan, made_paths):
+            psha = pdfread.sha256_of(out)
+            dup = self.db.one("SELECT id FROM files WHERE sha256=? AND status NOT IN ('skipped', 'duplicate_file')", (psha,))
+            row = dict(path=str(out), name=out.name, sha256=psha, size=out.stat().st_size, first_seen=now, updated=now, batch_id=bid)
+            if dup:
+                self.db.insert("files", status="duplicate_file", reason=f"identical to file #{dup['id']}", **row)
+            else:
+                self.db.insert("files", status="new", **row)
+                made += 1
+        self.db.event("info", f"{p.name}: held {len(plan)} orders, cut into one file per order ({', '.join(po for po, _, _ in plan)}); the original is in archive/split")
+        return made
 
     # ------------------------------------------------------------------ analysis
     def analyze_pending(self, limit=1):
@@ -417,6 +468,10 @@ class Engine:
         cfg = settings.load()
         if ex is None:
             ex = X.extract(doc, fmt, cfg["ocr"]["conf_min"])
+        elif fmt.format_id == readers.PO_SHEET_ID:
+            for field, value, rid in learn.apply_rules(self.db, ex):          # rules a person approved fill in what the sheet cannot say
+                self.db.event("info", f"{learn.FIELDS[field]} set to \"{value}\" by learned rule #{rid}", fid)
+            readers.pack_warning(ex)
         probs = V.validate(ex, db=self.db, file_id=fid, format_id=fmt.format_id)
         verdict = V.worst(probs)
         st = self._stats(fmt.format_id)
@@ -428,7 +483,9 @@ class Engine:
             builtin = fmt.format_id == readers.PO_SHEET_ID
             self.db.set_file(fid, "needs_review", reason=(f"the built-in reader could not read this file completely: {why}" if builtin
                                                           else f"the saved format '{fmt.format_id}' did not read this file properly: {why}"), **base)
-            if (st["failed"] + 1) % 3 == 0 and not builtin:       # three failures of one format: ask for a repaired version (a built-in reader has no recipe to repair)
+            if builtin:                                           # Claude writes a format for this sheet; a person checks it (or enters the order by hand)
+                self._to_cluster(fid, doc, None, 0.0, why=f"the built-in reader could not read it completely: {why}")
+            else:                                                 # a saved format failed: Claude repairs it
                 self._to_cluster(fid, doc, fmt, 1.0, repair=[p["msg"] for p in probs if p["kind"] == "structural"])
         elif verdict == "review":
             self.db.set_file(fid, "needs_review", reason="; ".join(p["msg"] for p in probs)[:400], **base)
@@ -458,7 +515,7 @@ class Engine:
             return best["id"]
         return self.db.insert("clusters", source_type=doc.source_type, n=1, token_counts=json.dumps({t: 1 for t in toks}), created=time.time())
 
-    def _to_cluster(self, fid, doc, best, score, repair=None):
+    def _to_cluster(self, fid, doc, best, score, repair=None, why=None):
         cfg = settings.load()
         cid = self._assign_cluster(doc)
         if repair:
@@ -466,9 +523,17 @@ class Engine:
         elif best is not None and score >= cfg["match_one_agent"]:
             kind, agents, base = "variant", 1, best.format_id
         else:
-            kind, agents, base = "new", 2, None
-        why = {"new": "unknown format (not seen before)", "variant": f"looks like '{base}' but only {score:.0%} match",
-               "repair": f"saved format '{base}' failed on this document"}[kind]
+            kind, agents, base = "new", 1, None                       # one agent (the sonnet / medium of the settings) for every format
+        why = why or {"new": "unknown format (not seen before)", "variant": f"looks like '{base}' but only {score:.0%} match",
+                      "repair": f"saved format '{base}' failed on this document"}[kind]
+        mode = self.db.kv_get(f"cluster_mode:{cid}")
+        if mode == "tried":                                            # the program already failed to learn this layout twice: enter by hand
+            self.db.set_file(fid, cluster_id=cid)
+            return self._make_manual(fid)
+        if mode in ("manual", "studying") and not repair:
+            self.db.set_file(fid, "needs_format", reason="waiting: the program is learning this layout from the first order a person entered by hand",
+                             cluster_id=cid)
+            return
         if not repair:
             self.db.set_file(fid, "needs_format", reason=why, cluster_id=cid)
         else:
@@ -498,10 +563,11 @@ class Engine:
         sample = self.db.one("SELECT * FROM files WHERE id=?", (p["sample_file_id"],))
         doc = self._load(sample)
         base = recipe.get_format(p["base_format"]) if p["base_format"] else None
-        system, prompt = claude_cli.build_request(p["kind"], doc, existing=base, problems=json.loads(p["problems_json"] or "[]"))
+        system, prompt = claude_cli.build_request(p["kind"], doc, existing=base, problems=json.loads(p["problems_json"] or "[]"),
+                                                   answer=self.db.kv_get(f"study_key:{pid}") if p["kind"] == "study" else None)
         req = claude_cli.paste_request_text(system, prompt)
         self.db.update("proposals", pid, request_text=req, updated=time.time())
-        if p["kind"] == "new" and not p["draft_a"] and settings.load().get("local_draft", True):
+        if p["kind"] in ("new", "study") and not p["draft_a"] and settings.load().get("local_draft", True):
             d = localdraft.draft(doc)
             if d:                          # plainly laid out: no Claude call, no tokens. The draft was already proved on the sample.
                 self.db.update("proposals", pid, draft_a=json.dumps(d.model_dump()), draft_b=None, agents_needed=1, status="running", error=None, updated=time.time())
@@ -558,10 +624,19 @@ class Engine:
         if "a" in out and "b" in out:
             report["diffs"] = X.diff_extractions(out["a"], out["b"])
         have = len(out)
+        if p["kind"] == "study" and "a" in out:
+            report["key_diffs"] = self._key_diffs(out["a"], self.db.kv_get(f"study_key:{pid}") or {"header": {}, "lines": []})
         status = "awaiting_approval" if have >= p["agents_needed"] else "needs_paste"
         self.db.update("proposals", pid, status=status, values_a=json.dumps(out.get("a")) if "a" in out else None,
                        values_b=json.dumps(out.get("b")) if "b" in out else None, report_json=json.dumps(report), error=None, updated=time.time())
         self.db.event("info", f"format request {pid} is ready for approval" if status == "awaiting_approval" else f"format request {pid}: waiting for another reply")
+        if p["kind"] == "study" and status == "awaiting_approval" and not report.get("key_diffs"):
+            d = recipe.RecipeDraft.model_validate_json(p["draft_a"])               # it reproduces what a person typed on this very order: that is the proof
+            try:
+                fid = self.approve_proposal(pid, "a", d.buyer or out["a"]["header"].get("buyer") or "Unknown")
+                self.db.event("info", f"format {fid} reproduces the order that was entered by hand: it is used for similar orders (the first {cfg['review_first_n']} are still checked by a person)")
+            except Exception as e:
+                self.db.event("warn", f"format request {pid} could not be approved automatically: {e}")
 
     def paste_reply(self, pid, slot, text):
         """A person pasted Claude's JSON reply (copy/paste mode)."""
@@ -597,6 +672,11 @@ class Engine:
             self.db.insert("format_stats", format_id=r.format_id, review_remaining=settings.load()["review_first_n"])
             self.db.update("proposals", pid, status="approved", updated=time.time())
             self.db.event("info", f"format approved: {r.format_id} ({r.buyer})")
+            if p["kind"] == "study":                          # the sample was entered by hand (and perhaps entered already): leave it alone, read the waiting ones
+                self.db.kv_set(f"cluster_mode:{p['cluster_id']}", None)
+                self.db.update("clusters", p["cluster_id"], blocked=0)
+                self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format'", (p["cluster_id"],))
+                return r.format_id
             # the sample file was just checked by a person: it skips the first-files review; the others are re-read
             self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format' AND id<>?", (p["cluster_id"], sample["id"]))
             self.db.set_file(sample["id"], "new", reason=None)
@@ -605,12 +685,76 @@ class Engine:
             return r.format_id
 
     def reject_proposal(self, pid):
+        """'This format is wrong': nothing is thrown away. The person enters the first order of this layout by hand on the review screen (not in
+        the ERP: the program types it into the ERP from there, and learns the layout from what was typed). Then Claude is asked again, this
+        time with the typed values as the answer the new format must reproduce."""
         p = self.db.one("SELECT * FROM proposals WHERE id=?", (pid,))
+        cid = p["cluster_id"]
         self.db.update("proposals", pid, status="rejected", updated=time.time())
-        self.db.update("clusters", p["cluster_id"], blocked=1)
-        self.db.run("UPDATE files SET reason='the proposed format was rejected; press Ask again to request another' "
-                    "WHERE cluster_id=? AND status='needs_format'", (p["cluster_id"],))
-        self.db.event("info", f"format request {pid} rejected")
+        self.db.update("clusters", cid, blocked=1)
+        tried = p["kind"] == "study"                                   # a format learned from a person's own entry was rejected too
+        self.db.kv_set(f"cluster_mode:{cid}", "tried" if tried else "manual")
+        waiting = self.db.all("SELECT id FROM files WHERE cluster_id=? AND status='needs_format' ORDER BY id", (cid,))
+        sample = p["sample_file_id"] if p["sample_file_id"] in [w["id"] for w in waiting] else (waiting[0]["id"] if waiting else None)
+        for w in waiting:
+            if tried or w["id"] == sample:
+                self._make_manual(w["id"])
+            else:
+                self.db.set_file(w["id"], reason="waiting: the first order of this layout is entered by hand so the program can learn it")
+        self.db.event("info", f"format request {pid} rejected: " + ("all its files are entered by hand" if tried else "the first order is entered by hand, then the program studies it"))
+
+    def _make_manual(self, fid):
+        """The file goes to Needs you as a form to fill in by hand (whatever the program managed to read stays in it)."""
+        f = self.db.one("SELECT * FROM files WHERE id=?", (fid,))
+        ex = json.loads(f["extracted_json"]) if f["extracted_json"] else {}
+        fc = settings.erp_fields()
+        ex.setdefault("header", {})
+        ex.setdefault("lines", [])
+        ex.setdefault("totals", {})
+        ex.setdefault("warnings", [])
+        ex.update(manual=True, table_found=True, line_keys=list(fc.get("line", {})),
+                  missing=[k for k in fc.get("header", {}) if k not in ex["header"]])
+        if not ex["lines"]:
+            ex["lines"] = [{"_page": 1, "sizes": {}}]
+        self.db.set_file(fid, "needs_review", reason=MANUAL_HELP, extracted_json=json.dumps(ex), problems_json="[]")
+
+    def _study(self, fid, cid, ex):
+        """An order of a rejected layout was entered by hand and approved: ask Claude for a format that reproduces exactly what was typed."""
+        if self.db.kv_get(f"cluster_mode:{cid}") != "manual":
+            return
+        key = {"header": {k: v for k, v in ex["header"].items() if v not in (None, "")},
+               "lines": [{k: L.get(k) for k in ("style", "colour", "qty", "unit_price", "line_total", "sizes") if L.get(k) not in (None, "", {})} for L in ex["lines"]]}
+        now = time.time()
+        pid = self.db.insert("proposals", cluster_id=cid, kind="study", base_format=None, agents_needed=1, status="waiting",
+                             sample_file_id=fid, problems_json="[]", created=now, updated=now)
+        self.db.kv_set(f"study_key:{pid}", key)
+        self.db.kv_set(f"cluster_mode:{cid}", "studying")
+        self.db.event("info", f"format request #{pid}: Claude studies the order that was entered by hand", fid)
+
+    @staticmethod
+    def _key_diffs(ex, key):
+        """Where a format's reading differs from what a person typed (empty list = the format reproduces it)."""
+        def norm(v):
+            t = re.sub(r"\s+", " ", str(v if v is not None else "")).strip().lower()
+            try:
+                return str(float(t.replace(",", "")))
+            except ValueError:
+                return t
+        out = []
+        for k, v in key["header"].items():
+            if k not in settings.erp_fields().get("header", {}):
+                continue
+            if norm(ex["header"].get(k)) != norm(v):
+                out.append(f"{k}: typed \"{v}\", format reads \"{ex['header'].get(k) or ''}\"")
+        if len(ex["lines"]) != len(key["lines"]):
+            out.append(f"lines: typed {len(key['lines'])}, format reads {len(ex['lines'])}")
+        else:
+            for i, (got, want) in enumerate(zip(ex["lines"], key["lines"]), 1):
+                for k, v in want.items():
+                    g = got.get(k)
+                    if (k == "sizes" and {a: int(b) for a, b in (g or {}).items()} != {a: int(b) for a, b in v.items()}) or (k != "sizes" and norm(g) != norm(v)):
+                        out.append(f"line {i} {k}: typed \"{v}\", format reads \"{g}\"")
+        return out[:12]
 
     def ask_again(self, cluster_id):
         self.db.update("clusters", cluster_id, blocked=0)
@@ -624,6 +768,8 @@ class Engine:
         """A rejected layout stays on hold until someone asks again: pressing 'Look for new files' (or restarting the program) does that."""
         n = 0
         for c in self.db.all("SELECT id FROM clusters WHERE blocked=1"):
+            if self.db.kv_get(f"cluster_mode:{c['id']}"):
+                continue
             try:
                 self.ask_again(c["id"])
                 n += 1
@@ -631,7 +777,7 @@ class Engine:
                 self.db.update("clusters", c["id"], blocked=0)
         return n
 
-    def reread_builtin(self):
+    def reread_builtin(self, force=False):
         """Files waiting (not yet entered) whose layout a built-in reader knows are read again by that reader: it replaces any earlier,
         model-drafted reading of the same sheet."""
         if not settings.load().get("builtin_readers", True):
@@ -641,8 +787,10 @@ class Engine:
             try:
                 if self.db.one("SELECT id FROM events WHERE file_id=? AND msg LIKE 'approved by a person%' LIMIT 1", (f["id"],)):
                     continue                                       # a person has checked (and maybe corrected) this one: never replace it behind their back
-                if f["format_id"] == readers.PO_SHEET_ID:          # already read by the built-in reader: again only if that reader has been improved
-                    if (json.loads(f["extracted_json"] or "{}").get("reader") or 0) >= readers.READER_VERSION:
+                if json.loads(f["extracted_json"] or "{}").get("manual"):
+                    continue                                       # a person is typing this one by hand
+                if f["format_id"] == readers.PO_SHEET_ID:          # already read by the built-in reader: again only if that reader has been improved (or a rule changed)
+                    if not force and (json.loads(f["extracted_json"] or "{}").get("reader") or 0) >= readers.READER_VERSION:
                         continue
                 elif not readers.recognises(self._load(f)):
                     continue
@@ -666,7 +814,7 @@ class Engine:
                 self.db.event("info", "saved formats changed: waiting files are being read again")
         self._fmt_sig = sig
         self.db.run("UPDATE proposals SET status='cancelled' WHERE status IN ('waiting','needs_paste','awaiting_approval') AND "
-                    "NOT EXISTS (SELECT 1 FROM files WHERE files.cluster_id=proposals.cluster_id AND files.status='needs_format')")
+                    "kind<>'study' AND NOT EXISTS (SELECT 1 FROM files WHERE files.cluster_id=proposals.cluster_id AND files.status='needs_format')")
 
     # ------------------------------------------------------------------ review
     def review_file(self, fid, action, values=None, override=False):
@@ -705,6 +853,18 @@ class Engine:
                 self.db.kv_set(f"adopt_ok:{fid}", pend)
                 self.db.kv_set(f"adopt_pending:{fid}", None)
             self._learn(fid)
+            if ex.get("manual") and f["cluster_id"]:
+                try:
+                    self._study(fid, f["cluster_id"], ex)
+                except Exception as e:
+                    self.db.event("warn", f"could not start studying the hand-entered order: {type(e).__name__}: {e}", fid)
+            try:
+                learn.record(self.db, fid, ex)
+                if settings.load().get("learn_values", True) and learn.mine(self.db):
+                    self.db.event("info", "a new rule was learned from what people typed and checked against every example; waiting files are read again")
+                    self.reread_builtin(force=True)
+            except Exception as e:                                # learning must never stop an approval
+                self.db.event("warn", f"learning from this approval failed: {type(e).__name__}: {e}", fid)
             if f["format_id"]:
                 st = self._stats(f["format_id"])
                 self.db.update("format_stats", f["format_id"], key="format_id", reviewed_ok=st["reviewed_ok"] + 1,
