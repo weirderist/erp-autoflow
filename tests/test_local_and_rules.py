@@ -113,3 +113,11 @@ def test_site_hints_reach_the_claude_prompt_masked(root):
     doc = pdfread.read_pdf(paths.INBOX / "h.pdf")
     _, user = claude_cli.build_request("new", doc)
     assert "NOTES FROM THE PERSON" in user and "123456789" not in user and "PO Number" in user
+
+
+def test_rejected_layout_is_asked_again_on_request(root):
+    eng = Engine(claude_runner=lambda *a, **k: None)
+    cid = eng.db.insert("clusters", source_type="text", n=1, token_counts="{}", created=time.time())
+    eng.db.update("clusters", cid, blocked=1)
+    assert eng.ask_all_again() == 0                       # no waiting file: just unblocked
+    assert eng.db.one("SELECT blocked FROM clusters WHERE id=?", (cid,))["blocked"] == 0

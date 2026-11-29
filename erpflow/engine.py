@@ -110,6 +110,10 @@ class Engine:
         self.last_error = None
         self.current = None
         self._fmt_sig = None
+        try:
+            self.ask_all_again()
+        except Exception:
+            pass
         if getattr(self.db, "recovered_from", None):
             self.db.event("error", f"the database was damaged (power cut?) and was restored from {self.db.recovered_from}: check the last orders in the ERP")
         self._recover()
@@ -605,6 +609,17 @@ class Engine:
             raise ValueError("no waiting files in that group")
         self.db.set_file(f["id"], "new", reason=None)
         self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format'", (cluster_id,))
+
+    def ask_all_again(self):
+        """A rejected layout stays on hold until someone asks again: pressing 'Look for new files' (or restarting the program) does that."""
+        n = 0
+        for c in self.db.all("SELECT id FROM clusters WHERE blocked=1"):
+            try:
+                self.ask_again(c["id"])
+                n += 1
+            except ValueError:
+                self.db.update("clusters", c["id"], blocked=0)
+        return n
 
     def reanalyze_waiting(self):
         """Saved formats changed (git pull, approval): read waiting files again."""

@@ -171,6 +171,7 @@ def create_app(engine=None, start_threads=True):
 
     @app.post("/api/rescan")
     def rescan():
+        eng.ask_all_again()
         return {"new": eng.scan_inbox(), "reanalysed": eng.reanalyze_waiting()}
 
     # ---------------------------------------------------------------- updates
