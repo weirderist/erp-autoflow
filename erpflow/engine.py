@@ -296,7 +296,7 @@ class Engine:
                     self.db.insert("batches", id=bid, created=pdf.stat().st_mtime, status="queued", last_added=now)
                 elif b["status"] in ("completed", "cancelled"):
                     self.db.update("batches", bid, status="paused", finished=None, pause_reason="a file was found that was not registered: press Resume")
-                dup = self.db.one("SELECT id FROM files WHERE sha256=?", (sha,))
+                dup = self.db.one("SELECT id FROM files WHERE sha256=? AND status NOT IN ('skipped', 'duplicate_file')", (sha,))   # a skipped or cancelled copy does not block the same PDF being dropped again
                 row = dict(path=str(pdf), name=pdf.name, sha256=sha, size=pdf.stat().st_size, first_seen=now, updated=now, batch_id=bid)
                 if dup:
                     self.db.insert("files", status="duplicate_file", reason=f"identical to file #{dup['id']}", **row)
@@ -341,7 +341,7 @@ class Engine:
                                       "Delete it by hand when closed.")
             except OSError:                                  # locked by another program, disk problem: try again at the next scan
                 continue
-            dup = self.db.one("SELECT id FROM files WHERE sha256=?", (sha,))
+            dup = self.db.one("SELECT id FROM files WHERE sha256=? AND status NOT IN ('skipped', 'duplicate_file')", (sha,))   # a skipped or cancelled copy does not block the same PDF being dropped again
             row = dict(path=str(dest), name=p.name, sha256=sha, size=dest.stat().st_size, first_seen=now, updated=now, batch_id=bid)
             if dup:
                 self.db.insert("files", status="duplicate_file", reason=f"identical to file #{dup['id']}", **row)
