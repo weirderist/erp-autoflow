@@ -31,7 +31,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import updater, claude_cli, extract as X, fingerprint, localdraft, mapping, paths, pdfread, recipe, rules, settings, validate as V
+from . import updater, claude_cli, extract as X, fingerprint, localdraft, mapping, paths, pdfread, readers, recipe, rules, settings, validate as V
 from .db import DB
 from .erp import Aborted, ERPError, OrderNotFound, Stopped, make_adapter
 from .erp.base import compare_values
@@ -112,6 +112,7 @@ class Engine:
         self._fmt_sig = None
         try:
             self.ask_all_again()
+            self.reread_builtin()
         except Exception:
             pass
         if getattr(self.db, "recovered_from", None):
@@ -382,6 +383,12 @@ class Engine:
             self.db.event("error", traceback.format_exc()[-600:], fid)
             return
         cfg = settings.load()
+        built = readers.try_read(doc) if cfg.get("builtin_readers", True) else None
+        if built:                                           # a layout the program reads by fixed code: no model, no guessing
+            fmt, ex = built
+            self.db.set_file(fid, source_type=doc.source_type, pages=len(doc.pages), match_score=1.0)
+            self._extract_and_route(fid, doc, fmt, 1.0, ex=ex)
+            return
         best, score = fingerprint.best_match(doc, recipe.load_formats())
         self.db.set_file(fid, source_type=doc.source_type, pages=len(doc.pages), match_score=round(score, 3))
         if best and score >= cfg["match_auto"]:
@@ -406,9 +413,10 @@ class Engine:
         return self.db.one("SELECT COUNT(*) n FROM files WHERE format_id=? AND status='needs_review' AND id<>? AND reason LIKE ?",
                            (format_id, fid, FIRST_REVIEW + "%"))["n"]
 
-    def _extract_and_route(self, fid, doc, fmt, score, reviewed=False):
+    def _extract_and_route(self, fid, doc, fmt, score, reviewed=False, ex=None):
         cfg = settings.load()
-        ex = X.extract(doc, fmt, cfg["ocr"]["conf_min"])
+        if ex is None:
+            ex = X.extract(doc, fmt, cfg["ocr"]["conf_min"])
         probs = V.validate(ex, db=self.db, file_id=fid, format_id=fmt.format_id)
         verdict = V.worst(probs)
         st = self._stats(fmt.format_id)
@@ -619,6 +627,22 @@ class Engine:
                 n += 1
             except ValueError:
                 self.db.update("clusters", c["id"], blocked=0)
+        return n
+
+    def reread_builtin(self):
+        """Files waiting (not yet entered) whose layout a built-in reader knows are read again by that reader: it replaces any earlier,
+        model-drafted reading of the same sheet."""
+        if not settings.load().get("builtin_readers", True):
+            return 0
+        n = 0
+        for f in self.db.all("SELECT * FROM files WHERE status IN ('needs_format','needs_review','ready') AND IFNULL(format_id,'')<>?",
+                             (readers.PO_SHEET_ID,)):
+            try:
+                if readers.recognises(self._load(f)):
+                    self.db.set_file(f["id"], "new", reason=None, format_id=None, cluster_id=None, extracted_json=None, problems_json=None)
+                    n += 1
+            except Exception:
+                continue
         return n
 
     def reanalyze_waiting(self):
