@@ -161,3 +161,36 @@ def test_brand_name_is_the_part_before_a_brand_of():
 def test_article_number_per_colour_block():
     ex = readers.read_po_sheet(_doc(_head() + _block(), _foot()))
     assert ex["lines"][0]["article_no"] == "123456"
+
+
+def test_title_not_on_the_first_line_and_thousands_in_row_quantity():
+    head = ["LOGO WORDS"] + _head(title="call order")
+    rows = (("38", "9.50", 1), ("40", "9.50", 1))
+    blk = _block(rows=rows)
+    blk = [x.replace("38 38 9.50 EUR 1 ", "38 38 9.50 EUR 1.200 ").replace("40 40 9.50 EUR 1 ", "40 40 9.50 EUR 800 ") for x in blk]
+    blk = [("Total quantity of items: 2.000" if x.startswith("Total quantity") else x) for x in blk]
+    ex = readers.read_po_sheet(_doc(head + blk, _foot(qty="2.000", amt="19000.00")))
+    assert ex["header"]["call_order"] is True and ex["header"]["po_number"] == "123456789"
+    assert ex["lines"][0]["sizes"] == {"38": 1200, "40": 800}, ex["warnings"]
+
+
+def test_unreadable_builtin_sheets_go_to_a_person_never_to_a_model_repair(root, monkeypatch):
+    from erpflow.db import DB
+    from erpflow.engine import Engine
+    from test_engine import StubClaude
+
+    eng = Engine(db=DB(), claude_runner=StubClaude())
+    asked = []
+    monkeypatch.setattr(Engine, "_to_cluster", lambda self, *a, **k: asked.append(k))
+    head = _head()
+    head[2] = "NOT A NUMBER"
+    d = _doc(head + _block(), _foot(po="x"))
+    monkeypatch.setattr(Engine, "_load", lambda self, f: d)
+    for i in range(3):
+        pdf = root / f"bad{i}.pdf"
+        pdf.write_bytes(b"%PDF-1.4 stub")
+        fid = eng.db.insert("files", status="new", path=str(pdf), name=pdf.name, sha256=f"b{i}", size=10, first_seen=0, updated=0, batch_id=None)
+        eng.analyze_file(fid)
+        f = eng.db.one("SELECT * FROM files WHERE id=?", (fid,))
+        assert f["status"] == "needs_review" and "built-in reader" in f["reason"]
+    assert not asked

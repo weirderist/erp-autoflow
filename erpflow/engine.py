@@ -425,8 +425,10 @@ class Engine:
         if verdict == "structural":
             self.db.update("format_stats", fmt.format_id, key="format_id", failed=st["failed"] + 1)
             why = "; ".join(p["msg"] for p in probs if p["kind"] == "structural")[:300]
-            self.db.set_file(fid, "needs_review", reason=f"the saved format '{fmt.format_id}' did not read this file properly: {why}", **base)
-            if (st["failed"] + 1) % 3 == 0:                       # three failures of one format: ask for a repaired version
+            builtin = fmt.format_id == readers.PO_SHEET_ID
+            self.db.set_file(fid, "needs_review", reason=(f"the built-in reader could not read this file completely: {why}" if builtin
+                                                          else f"the saved format '{fmt.format_id}' did not read this file properly: {why}"), **base)
+            if (st["failed"] + 1) % 3 == 0 and not builtin:       # three failures of one format: ask for a repaired version (a built-in reader has no recipe to repair)
                 self._to_cluster(fid, doc, fmt, 1.0, repair=[p["msg"] for p in probs if p["kind"] == "structural"])
         elif verdict == "review":
             self.db.set_file(fid, "needs_review", reason="; ".join(p["msg"] for p in probs)[:400], **base)

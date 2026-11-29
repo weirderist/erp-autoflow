@@ -13,7 +13,6 @@ Layout "po-sheet" (one buyer group, several brands, text PDFs, 2+ pages):
   "Item Group supplier item specification ..." row (style code), "SIZE ... Unit Price CUR quantity EAN" rows, "Total quantity of items: N";
   the last page has "items quantity of total orders total amount in:EUR" with the three totals under it.
 """
-import datetime as dt
 import re
 from dataclasses import dataclass
 
@@ -21,7 +20,7 @@ from .extract import parse_date, parse_number
 from .pdfread import norm
 
 PO_SHEET_ID = "builtin-po-sheet"
-READER_VERSION = 2          # raise when the reader changes: waiting files read by an older version are read again
+READER_VERSION = 3          # raise when the reader changes: waiting files read by an older version are read again
 
 DATE_FORMATS = ["%d-%m-%Y", "%d.%m.%Y", "%d/%m/%Y"]
 _DATE = r"\d{2}[-./]\d{2}[-./]\d{4}"
@@ -116,11 +115,11 @@ def _parse_size_row(text):
     """'<size> [<supplier size>] <price> <CUR> <qty> <EAN>' -> (size, price, cur, qty) or None."""
     toks = text.split()
     for k, tk in enumerate(toks):
-        if _CUR.match(tk) and k >= 2 and k + 1 < len(toks) and _PRICE.match(toks[k - 1]) and re.fullmatch(r"\d+", toks[k + 1]):
+        if _CUR.match(tk) and k >= 2 and k + 1 < len(toks) and _PRICE.match(toks[k - 1]) and re.fullmatch(r"\d+(?:[.,]\d{3})*", toks[k + 1]):
             size = toks[0] if k - 1 >= 1 else None
             if size is None:
                 return None
-            return size, parse_number(toks[k - 1]), tk, int(toks[k + 1])
+            return size, parse_number(toks[k - 1]), tk, _int(toks[k + 1])
     return None
 
 
@@ -134,11 +133,13 @@ def read_po_sheet(doc):
     p1 = [t for p, t in lines if p == 1]
 
     # ---- title, brand text
-    title = norm_text(p1[0]) if p1 else ""
+    kinds = ("order", "call order", "block order", "repeat order", "repeatorder", "initial order", "initialorder")
+    title = next((norm_text(t) for t in p1[:4] if norm_text(t) in kinds), norm_text(p1[0]) if p1 else "")
     h["order_kind"] = title
     h["call_order"] = title.startswith("call order")
-    if len(p1) > 1:
-        letter = re.split(r"\b(?:block\s+|call\s+)?order\s+(?:NO|EO|Nr)\b", p1[1], maxsplit=1, flags=re.I)[0]
+    head = next((t for t in p1[:6] if re.search(r"po\s*number", t, re.I)), p1[1] if len(p1) > 1 else None)
+    if head:
+        letter = re.split(r"\b(?:block\s+|call\s+)?order\s+(?:NO|EO|Nr)\b", head, maxsplit=1, flags=re.I)[0]
         h["brand_text"] = _squash(letter)
         h["buyer"] = h["brand_text"]
         # the brand's own name: what stands before "a brand of the <group>" (other brands name their group in the letterhead too)
@@ -208,11 +209,19 @@ def read_po_sheet(doc):
             break
 
     # ---- colour blocks
-    blocks, cur, in_sizes = [], None, False
+    blocks, cur, in_sizes, pending_article, want_article = [], None, False, None, False
     for pg, t in lines:
         nt = norm_text(t)
+        if want_article:                                   # the row under "Item no. item specification ...": its first token is the article number
+            want_article = False
+            ma = re.match(r"\s*(\d{5,8})\b", t)
+            pending_article = ma.group(1) if ma else None
+            continue
+        if "item no" in nt and "item specification" in nt and "item group" not in nt:
+            want_article = True
+            continue
         if "item group" in nt and "supplier item specification" in nt:
-            cur = {"page": pg, "style_text": None, "sizes": {}, "prices": {}, "cur": set(), "total": None, "rows": 0}
+            cur = {"page": pg, "article": pending_article, "style_text": None, "sizes": {}, "prices": {}, "cur": set(), "total": None, "rows": 0}
             blocks.append(cur)
             in_sizes = False
             cur["await_style"] = True
@@ -282,7 +291,7 @@ def read_po_sheet(doc):
         if b["total"] is None:
             warn.append(f"lines[{k}].qty: no 'Total quantity of items' found for colour block {k + 1}")
         prices = {p for p in b["prices"].values() if p is not None}
-        L = {"_page": b["page"], "style": b.get("style"), "colour": b.get("colour", ""), "sizes": sizes, "qty": qty}
+        L = {"_page": b["page"], "style": b.get("style"), "article_no": b.get("article"), "colour": b.get("colour", ""), "sizes": sizes, "qty": qty}
         if prices:
             L["line_total"] = round(sum(sizes[s] * (b["prices"][s] or 0) for s in sizes), 2)
             if len(prices) > 1:
