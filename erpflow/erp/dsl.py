@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 from .. import paths, settings
 from .base import Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
 
-STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage"}
+STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage", "select2", "popup", "fill_grid", "expect_value", "expect_not_text"}
 _TPL = re.compile(r"\{([A-Za-z_][\w.]*)(?:\|([^}]*))?\}")
 
 
@@ -240,6 +240,12 @@ class PlaywrightAdapter(Adapter):
                 v = loc.inner_text(timeout=1500)
             if v.strip():
                 return False
+        if "if_hidden" in step:                                  # run the step only when this element is NOT on the page
+            try:
+                self._loc(step["if_hidden"], ctx).first.wait_for(state="visible", timeout=1200)
+                return False
+            except Exception:
+                pass
         if "if_visible" in step:
             try:
                 self._loc(step["if_visible"], ctx).first.wait_for(state="visible", timeout=1500)
@@ -350,6 +356,11 @@ class PlaywrightAdapter(Adapter):
                     want = render(step["contains"], ctx)
                     if want.casefold() not in txt.casefold():
                         raise StructuralError(f"expected {want!r} in {step['selector']}, found {txt[:80]!r}")
+                elif do == "expect_not_text":
+                    txt = self._loc(step["selector"], ctx).first.inner_text()
+                    bad = render(step["contains"], ctx)
+                    if bad.casefold() in txt.casefold():
+                        raise StructuralError(step.get("message") or f"{step['selector']} still shows {txt[:80]!r}: the ERP did not fill it, a person must")
                 elif do == "capture":
                     cap = self._loc(step["selector"], ctx)
                     if step.get("optional"):                              # absent = "not there", e.g. a search that finds no order
@@ -357,6 +368,8 @@ class PlaywrightAdapter(Adapter):
                             cap.first.wait_for(state="visible", timeout=step.get("timeout_ms", 2500))
                         except Exception:
                             continue
+                    if step.get("unique") and cap.count() > 1:
+                        raise StructuralError(f"capture {step['as']}: {cap.count()} rows match, expected exactly one")
                     v = self._read(cap.first if step.get("optional") else cap, step.get("attr", "text"))
                     if step.get("regex"):
                         m = re.search(step["regex"], v)
@@ -367,12 +380,117 @@ class PlaywrightAdapter(Adapter):
                     st["vars"][step["as"]] = v.strip()
                     if step["as"] == "order_ref" and st.get("hook") and v.strip():
                         st["hook"]("ref", 0, None, v.strip())            # the ERP's own order number is written down at once
+                elif do == "select2":
+                    self._select2(step, ctx)
+                elif do == "popup":
+                    self._popup(step, ctx)
+                elif do == "fill_grid":
+                    self._fill_grid(step, ctx)
+                elif do == "expect_value":
+                    got = self._loc(step["selector"], ctx).first.input_value().strip()
+                    want = render(step["equals"], ctx).strip()
+                    if not self._same_text(got, want, step.get("numeric", False)):
+                        raise StructuralError(f"{step['selector']}: the ERP shows {got!r}, the order says {want!r}")
                 else:
                     raise StructuralError(f"unknown step type {do!r}")
             except (Aborted, _Rehearsal, ERPError):
                 raise
             except Exception as e:
                 raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {str(e)[:200]}")
+
+    @staticmethod
+    def _same_text(a, b, numeric=False):
+        if numeric:
+            try:
+                from decimal import Decimal
+                return Decimal(a.replace(",", "")) == Decimal(b.replace(",", ""))
+            except Exception:
+                return False
+        return " ".join(a.split()).casefold() == " ".join(b.split()).casefold()
+
+    def _select2(self, step, ctx):
+        """A searchable (select2) dropdown. Picks the option whose text is exactly the wanted one; zero or several matches = a person decides."""
+        sel = render(step["selector"], ctx)
+        want = render(step["value"], ctx).strip()
+        if not want:
+            raise StructuralError(f"dropdown {sel}: nothing to choose (the value is empty)")
+        pg = self.page
+        pg.locator(f"{sel} + .select2-container .select2-selection").first.click()
+        box = pg.locator("input.select2-search__field:visible").first
+        box.fill(want)
+        pg.wait_for_timeout(step.get("settle_ms", 900))
+        opts = pg.locator("li.select2-results__option[role=treeitem]:visible")
+        texts = [" ".join(t.split()) for t in opts.all_inner_texts()]
+        hits = [i for i, t in enumerate(texts) if t.casefold() == " ".join(want.split()).casefold()]
+        if not hits and step.get("contains") and len(texts) == 1:
+            hits = [0]
+        if len(hits) != 1:
+            pg.keyboard.press("Escape")
+            raise OrderNotFound(f"dropdown {sel}: {len(hits) or 'no'} option matches {want!r} ({len(texts)} shown)") if step.get("needs_person", True) \
+                else StructuralError(f"dropdown {sel}: {len(hits) or 'no'} option matches {want!r}")
+        opts.nth(hits[0]).click()
+        shown = " ".join(pg.locator(f"#select2-{sel.lstrip('#')}-container").first.inner_text().split())
+        if want.casefold() not in shown.casefold() and shown.casefold() not in want.casefold():
+            raise StructuralError(f"dropdown {sel}: shows {shown!r} after choosing {want!r}")
+
+    def _popup(self, step, ctx):
+        """The ERP's message box. Only known harmless texts are closed; any other text stops the order with the text shown."""
+        label = step.get("label_selector", "#AlertlabelFL")
+        ok = step.get("ok_selector", "#btnOkR")
+        try:
+            self.page.locator(label).first.wait_for(state="visible", timeout=step.get("timeout_ms", 6000 if not step.get("optional") else 1500))
+        except Exception:
+            if step.get("optional"):
+                return
+            raise StructuralError("the ERP showed no message after the step, but one was expected")
+        text = " ".join(self.page.locator(label).first.inner_text().split())
+        allow = [render(a, ctx).casefold() for a in step.get("allow", [])]
+        deny = [d.casefold() for d in step.get("deny", ["not ", "fail", "error", "already", "duplicate", "exist", "invalid", "cannot", "can't", "unable"])]
+        if any(d in text.casefold() for d in deny) or not any(a in text.casefold() for a in allow):
+            raise StructuralError(f"the ERP says: {text[:200]!r}")
+        self.page.locator(ok).first.click()
+        self.page.locator(label).first.wait_for(state="hidden", timeout=4000)
+
+    def _fill_grid(self, step, ctx):
+        """Fills one row of a size grid, matching each size to its column by the HEADER TEXT, never by position."""
+        pg = self.page
+        tbl = pg.locator(render(step["table"], ctx)).first
+        rows = tbl.locator("tr")
+        heads = [" ".join(t.split()) for t in rows.nth(step.get("header_row", 0)).locator("th,td").all_inner_texts()]
+        row = rows.nth(step["row"])
+        cells = row.locator("td")
+        want = {}
+        if "value" in step:
+            v = render(step["value"], ctx)
+            want = {n: v for n in (ctx.get("sizes") or {})}
+        else:
+            want = {n: (str(int(q)) if float(q) == int(q) else str(q)) for n, q in (ctx.get("sizes") or {}).items()}
+        if not want:
+            raise StructuralError("the order has no sizes to enter")
+        pos = {}
+        for n in want:
+            idx = [i for i, h in enumerate(heads) if h.casefold() == " ".join(str(n).split()).casefold()]
+            if len(idx) != 1:
+                raise OrderNotFound(f"size {n!r} is not a column of the ERP grid (columns: {[h for h in heads if h]})")
+            pos[n] = idx[0]
+        inp = step.get("input", "input")
+        for n, i in pos.items():
+            box = cells.nth(i).locator(inp).first
+            box.fill(want[n])
+            if step.get("then_press"):
+                box.press(step["then_press"])
+        for i, h in enumerate(heads):                                  # a size column the order does not have must stay empty
+            if h and i not in pos.values():
+                try:
+                    val = cells.nth(i).locator(inp).first.input_value(timeout=800).strip()
+                except Exception:
+                    continue
+                if val not in ("", "0", "0.00"):
+                    raise OrderNotFound(f"the ERP grid already shows {val} under size {h!r}, which is not on the order")
+        for n, i in pos.items():
+            got = cells.nth(i).locator(inp).first.input_value().strip()
+            if not self._same_text(got, want[n], True):
+                raise StructuralError(f"size {n}: typed {want[n]} but the grid shows {got!r}")
 
     @staticmethod
     def _read(loc, attr):
@@ -404,7 +522,7 @@ class PlaywrightAdapter(Adapter):
                     rec["sizes"] = {}
                     els = row.locator(sz["selector"])
                     for j in range(els.count()):
-                        rec["sizes"][els.nth(j).locator(sz["name"]).inner_text().strip()] = els.nth(j).locator(sz["qty"]).inner_text().strip()
+                        rec["sizes"][els.nth(j).locator(sz["name"]).first.inner_text().strip()] = self._read(els.nth(j).locator(sz["qty"]).first, sz.get("qty_attr", "text")).strip()
                 out["lines"].append(rec)
         return out
 
@@ -502,9 +620,11 @@ class PlaywrightAdapter(Adapter):
         except ERPError as e:
             shot = self._shot(tag, "error")
             self._abandon() if not st["committed"] else None
+            if isinstance(e, OrderNotFound) and st["committed"]:
+                e = StructuralError(str(e))                  # "nothing was saved" would be untrue: part of the order is already in the ERP
             e.screenshot = shot
             e.committed = st["committed"]
-            raise
+            raise e
         ref = st["vars"].get("order_ref") or st["vars"].get("erp_ref") or ctx.get("order_ref") or ctx.get("erp_ref")
         ctx["order_ref"] = ref or ctx.get("order_ref", "")
         try:
