@@ -103,3 +103,13 @@ def test_rules_never_cover_free_text_numbers_or_dates(root):
                              "lines": [{"style": "ST-1013", "colour": "Off White", "qty": 276, "sizes": {"S": 1}}]})
     assert ob["header.po_number"] == {"99999999"} and ob["line.style"] == {"AA-9999"} and ob["line.colour"] == {"?"} and ob["header.ship_to"] == {"?"}
     assert "header.po_date" not in ob and "line.qty" not in ob and "header.buyer" not in ob
+
+
+def test_site_hints_reach_the_claude_prompt_masked(root):
+    from erpflow import claude_cli, paths, pdfread
+    (paths.SITE).mkdir(parents=True, exist_ok=True)
+    (paths.SITE / "claude_hints.md").write_text("po_number is 123456789 after the label PO Number", encoding="utf-8")
+    ms.build(paths.INBOX, [("h.pdf", "acme", 3, 10, False)])
+    doc = pdfread.read_pdf(paths.INBOX / "h.pdf")
+    _, user = claude_cli.build_request("new", doc)
+    assert "NOTES FROM THE PERSON" in user and "123456789" not in user and "PO Number" in user

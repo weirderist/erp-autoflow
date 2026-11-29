@@ -98,6 +98,10 @@ def build_request(kind, doc, existing=None, problems=None):
                              extra=(existing.buyer,))]       # the saved recipe holds the real buyer name and heading words: hide them like the page text
     if kind == "repair" and problems:
         p += ["", "THE EXISTING RECIPE FAILED ON THIS DOCUMENT WITH:"] + [f"- {x}" for x in problems[:8]]
+    hints = settings.resolve("config/claude_hints.md")
+    if hints.exists() and hints.read_text(encoding="utf-8").strip():     # this company's own notes about its buyers' sheets (site/, never committed)
+        p += ["", "NOTES FROM THE PERSON WHO KNOWS THESE ORDERS (they win over your own guess):",
+              re.sub(r"(?<!\\)\d", "9", mask.mask_text(hints.read_text(encoding="utf-8").strip()[:3000]))]
     p += ["", "MASKED PAGE TEXT", text]
     return SYSTEM, "\n".join(p)
 
