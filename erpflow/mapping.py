@@ -21,9 +21,29 @@ def load():
     return settings.load_json(f) if f.exists() else None
 
 
-def detect_brand(cfg, header):
-    """The one brand whose match words appear in the PDF's buyer / brand text; none or several = unknown (review)."""
-    hay = " ".join(str(header.get(k) or "") for k in ("brand_text", "buyer", "sender")).lower()
+def page_info(path):
+    """(text of the top 14 % of page 1, short hashes of its images): the letterhead and the logo. Local only, nothing is sent anywhere."""
+    import hashlib
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        p = pdf.pages[0]
+        H = float(p.height)
+        text = " ".join(ln["text"] for ln in p.extract_text_lines() if ln["top"] / H < 0.14)
+        hashes = []
+        for im in p.images:
+            try:
+                hashes.append(hashlib.sha1(im["stream"].get_data()).hexdigest()[:12])
+            except Exception:
+                pass
+    return text, hashes
+
+
+def detect_brand(cfg, header, top_text="", hashes=()):
+    """The one brand whose logo hash or match words appear on the PDF; none or several = unknown (review). The logo is the stronger sign."""
+    by_logo = [n for n, b in cfg.get("brands", {}).items() if set(b.get("logo", [])) & set(hashes)]
+    if len(by_logo) == 1:
+        return by_logo[0]
+    hay = " ".join([str(header.get(k) or "") for k in ("brand_text", "buyer", "sender")] + [top_text]).lower()
     hits = [name for name, b in cfg.get("brands", {}).items() if any(m.lower() in hay for m in b.get("match", []))]
     if len(hits) != 1:
         raise MappingError("cannot tell which buyer this order is from (" + ("matches " + ", ".join(hits) if hits else "no known brand text found")
@@ -40,15 +60,18 @@ def _clean(s):
     return re.sub(r"\s+", "", str(s))
 
 
-def apply(header, lines, cfg=None):
+def apply(header, lines, cfg=None, top_text="", hashes=()):
     """Returns (header, lines) with the ERP fields added. Raises MappingError when something needed is missing or unknown."""
     cfg = cfg if cfg is not None else load()
     if not cfg:
         return header, lines
     h = dict(header)
-    brand = detect_brand(cfg, h)
+    brand = detect_brand(cfg, h, top_text, hashes)
     b = cfg["brands"][brand]
     h["brand"], h["brand_code"], h["buyer_label"] = brand, b["code"], b["buyer"]
+    for word, label in (b.get("buyer_by_header") or {}).items():      # e.g. a "block order" sheet uses a Buyer option of that name
+        if word.lower() in top_text.lower()[:400]:
+            h["buyer_label"] = label
     if not lines:
         raise MappingError("the PDF has no style lines")
     L = [dict(x) for x in lines]
@@ -105,4 +128,11 @@ def apply(header, lines, cfg=None):
         x["certification"] = x.get("certification") or h.get("certification") or ""
         if x["rate"] in (None, ""):
             raise MappingError(f"no unit price for style {x['style_code']}")
+        amt = h.get("total_amount")
+        try:
+            if amt not in (None, "") and x.get("qty") and abs(float(amt) / float(x["qty"]) - float(x["rate"])) > 0.005:
+                raise MappingError(f"the PDF's total amount / quantity ({float(amt) / float(x['qty']):.4f}) is not the unit price ({x['rate']}): "
+                                   "the prices differ by size, enter this one by hand")
+        except (TypeError, ValueError):
+            pass
     return h, L

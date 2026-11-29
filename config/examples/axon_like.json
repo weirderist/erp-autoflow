@@ -207,14 +207,19 @@
       {
        "do": "popup",
        "allow": [
-        "Data Loaded SuccessFully"
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
        ],
        "optional": true
       },
       {
        "do": "select2",
        "selector": "#ddlstyle",
-       "value": "{style_option}"
+       "value": "{style_option}",
+       "alt": [
+        "{style_option}({season_no})"
+       ]
       },
       {
        "do": "select2",
@@ -311,14 +316,17 @@
       {
        "do": "popup",
        "allow": [
-        "Data Loaded SuccessFully"
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
        ],
        "optional": true
       },
       {
        "do": "popup",
        "allow": [
-        "Shipment has been made"
+        "Shipment has been made",
+        "Planning has been made"
        ],
        "optional": true
       },
@@ -388,7 +396,9 @@
       {
        "do": "popup",
        "allow": [
-        "Data Loaded SuccessFully"
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
        ],
        "optional": true
       },
@@ -464,7 +474,9 @@
       {
        "do": "popup",
        "allow": [
-        "Data Loaded SuccessFully"
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
        ],
        "optional": true
       },
@@ -546,13 +558,17 @@
    {
     "do": "popup",
     "allow": [
-     "Data Loaded SuccessFully"
+     "Data Loaded SuccessFully",
+     "Planning has been made",
+     "Shipment has been made"
     ],
     "optional": true
    },
    {
     "do": "popup",
     "allow": [
+     "Data Loaded SuccessFully",
+     "Planning has been made",
      "Shipment has been made"
     ],
     "optional": true

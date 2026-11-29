@@ -50,3 +50,17 @@ def test_several_lines_and_pack_hint_go_to_review():
 def test_pack_label_is_built_and_text_is_optional():
     h, l = mapping.apply({**H, "pack": 2}, [{**L[0], "description": None}], {**CFG, "units": {"pack_format": "{pack} Pack"}})
     assert h["unit_label"] == "2 Pack" and l[0]["description"] == ""
+
+
+def test_logo_beats_text_and_block_order_changes_buyer():
+    cfg = {**CFG, "brands": {**CFG["brands"], "witt": {**CFG["brands"]["witt"], "logo": ["abc123"], "buyer_by_header": {"block order": "BLOCK ORDER"}}}}
+    h, _ = mapping.apply({"po_number": "1"}, L, cfg, top_text="block order xyz", hashes=["abc123"])
+    assert h["brand"] == "witt" and h["buyer_label"] == "BLOCK ORDER"
+    h, _ = mapping.apply({"po_number": "1"}, L, cfg, top_text="order", hashes=["abc123"])
+    assert h["buyer_label"] == "WITT BUYER"
+
+
+def test_prices_that_differ_by_size_go_to_review():
+    with pytest.raises(mapping.MappingError):
+        mapping.apply({**H, "total_amount": 262.0}, L, CFG)           # 262 / 100 = 2.62, not the 2.5 read
+    mapping.apply({**H, "total_amount": 250.0}, L, CFG)

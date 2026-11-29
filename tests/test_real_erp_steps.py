@@ -97,3 +97,10 @@ def test_saved_popup_is_accepted_but_not_saved_is_not(ad):
             with pytest.raises(StructuralError):
                 run(ad, [{"do": "popup", "allow": ["saved"]}])
             ad.page.evaluate("AlertModal.style.display='none'")
+
+
+def test_select2_tries_the_alternative_label_when_the_first_is_absent(ad):
+    run(ad, [{"do": "select2", "selector": "#ddlBuyer", "value": "NO SUCH", "alt": ["ACME GmbH Wien"]}])
+    assert ad.page.inner_text("#select2-ddlBuyer-container") == "ACME GmbH Wien"
+    with pytest.raises(OrderNotFound):
+        run(ad, [{"do": "select2", "selector": "#ddlBuyer", "value": "NO SUCH", "alt": ["ALSO NO"]}])

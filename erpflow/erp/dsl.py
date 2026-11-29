@@ -415,19 +415,26 @@ class PlaywrightAdapter(Adapter):
         if not want:
             raise StructuralError(f"dropdown {sel}: nothing to choose (the value is empty)")
         pg = self.page
-        pg.locator(f"{sel} + .select2-container .select2-selection").first.click()
-        box = pg.locator("input.select2-search__field:visible").first
-        box.fill(want)
-        pg.wait_for_timeout(step.get("settle_ms", 900))
-        opts = pg.locator("li.select2-results__option[role=treeitem]:visible")
-        texts = [" ".join(t.split()) for t in opts.all_inner_texts()]
-        hits = [i for i, t in enumerate(texts) if t.casefold() == " ".join(want.split()).casefold()]
-        if not hits and step.get("contains") and len(texts) == 1:
-            hits = [0]
-        if len(hits) != 1:
+        alts = [render(a, ctx, allow_missing=True).strip() for a in step.get("alt", [])]
+        tries = [want] + [a for a in alts if a and a != want]
+        for n, w in enumerate(tries):
+            pg.locator(f"{sel} + .select2-container .select2-selection").first.click()
+            box = pg.locator("input.select2-search__field:visible").first
+            box.fill(w)
+            pg.wait_for_timeout(step.get("settle_ms", 900))
+            opts = pg.locator("li.select2-results__option[role=treeitem]:visible")
+            texts = [" ".join(t.split()) for t in opts.all_inner_texts()]
+            hits = [i for i, t in enumerate(texts) if t.casefold() == " ".join(w.split()).casefold()]
+            if not hits and step.get("contains") and len(texts) == 1:
+                hits = [0]
+            if len(hits) == 1:
+                break
             pg.keyboard.press("Escape")
-            raise OrderNotFound(f"dropdown {sel}: {len(hits) or 'no'} option matches {want!r} ({len(texts)} shown)") if step.get("needs_person", True) \
-                else StructuralError(f"dropdown {sel}: {len(hits) or 'no'} option matches {want!r}")
+            if hits or n == len(tries) - 1:                      # several matches, or nothing left to try: a person decides
+                msg = f"dropdown {sel}: {len(hits) or 'no'} option matches {' or '.join(map(repr, tries))} ({len(texts)} shown)"
+                raise OrderNotFound(msg) if step.get("needs_person", True) else StructuralError(msg)
+            pg.wait_for_timeout(300)
+        want = w
         opts.nth(hits[0]).click()
         shown = " ".join(pg.locator(f"#select2-{sel.lstrip('#')}-container").first.inner_text().split())
         if want.casefold() not in shown.casefold() and shown.casefold() not in want.casefold():

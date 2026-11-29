@@ -1,20 +1,68 @@
 {
   "_note": "PLACEHOLDER until the real ERP form is recorded. 'required' fields must be found or the file is not entered.",
   "header": {
-    "buyer":     { "required": true,  "type": "text" },
-    "po_number": { "required": true,  "type": "text" },
-    "po_date":   { "required": true,  "type": "date" },
-    "ship_date": { "required": false, "type": "date" },
-    "terms":     { "required": false, "type": "text" },
-    "ship_to":   { "required": false, "type": "text" }
+    "buyer": {
+      "required": true,
+      "type": "text"
+    },
+    "po_number": {
+      "required": true,
+      "type": "text"
+    },
+    "po_date": {
+      "required": true,
+      "type": "date"
+    },
+    "ship_date": {
+      "required": false,
+      "type": "date"
+    },
+    "terms": {
+      "required": false,
+      "type": "text"
+    },
+    "ship_to": {
+      "required": false,
+      "type": "text"
+    },
+    "season": {
+      "required": false,
+      "type": "text"
+    },
+    "currency": {
+      "required": false,
+      "type": "text"
+    },
+    "total_amount": {
+      "required": false,
+      "type": "number"
+    }
   },
   "line": {
-    "style":       { "required": true,  "type": "text" },
-    "description": { "required": false, "type": "text" },
-    "colour":      { "required": true,  "type": "text" },
-    "qty":         { "required": true,  "type": "int" },
-    "unit_price":  { "required": false, "type": "number" },
-    "line_total":  { "required": false, "type": "number" }
+    "style": {
+      "required": true,
+      "type": "text"
+    },
+    "description": {
+      "required": false,
+      "type": "text"
+    },
+    "colour": {
+      "required": true,
+      "type": "text"
+    },
+    "qty": {
+      "required": true,
+      "type": "int"
+    },
+    "unit_price": {
+      "required": false,
+      "type": "number"
+    },
+    "line_total": {
+      "required": false,
+      "type": "number"
+    }
   },
   "sizes_required": true
 }

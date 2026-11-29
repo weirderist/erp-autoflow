@@ -888,7 +888,14 @@ class Engine:
         ex = json.loads(row["extracted_json"])
         values = {"header": ex["header"], "lines": ex["lines"]}
         try:
-            values["header"], values["lines"] = mapping.apply(ex["header"], ex["lines"])
+            mcfg = mapping.load()
+            top, hashes = "", ()
+            if mcfg:
+                try:
+                    top, hashes = mapping.page_info(row["path"])
+                except Exception as ee:
+                    self.db.event("warn", f"could not read the letterhead/logo: {ee}", fid)
+            values["header"], values["lines"] = mapping.apply(ex["header"], ex["lines"], mcfg, top, hashes)
         except mapping.MappingError as e:
             self.db.set_file(fid, "needs_review", reason=str(e))
             return True
