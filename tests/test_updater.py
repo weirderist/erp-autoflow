@@ -24,6 +24,7 @@ def pair(root, tmp_path):
     subprocess.run(["git", "clone", "-q", str(origin), str(dev)], check=True, capture_output=True)
     git(dev, "checkout", "-q", "-b", "release")
     (dev / "VERSION").write_text("1.0.0\n"); (dev / "requirements.txt").write_text("fastapi\n"); (dev / "app.py").write_text("print(1)\n")
+    (dev / "erpflow").mkdir(); (dev / "erpflow" / "db.py").write_text("SCHEMA_VERSION = 3\n")
     git(dev, "add", "-A"); git(dev, "commit", "-qm", "v1"); git(dev, "push", "-q", "origin", "release")
     r = subprocess.run(["git", "clone", "-q", "-b", "release", str(origin), str(pc)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
@@ -31,6 +32,7 @@ def pair(root, tmp_path):
     def publish(version, extra=None):
         (dev / "VERSION").write_text(version + "\n")
         for k, v in (extra or {}).items():
+            (dev / k).parent.mkdir(parents=True, exist_ok=True)
             (dev / k).write_text(v)
         git(dev, "add", "-A"); git(dev, "commit", "-qm", f"release {version}"); git(dev, "push", "-q", "origin", "release")
     return dev, pc, publish

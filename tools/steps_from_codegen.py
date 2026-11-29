@@ -196,7 +196,11 @@ class Conv:
         if meth in ("click", "dblclick"):
             if meth == "dblclick":
                 self.warn(no, "double click recorded as a single click: check it")
-            self.add({"do": "click", "selector": sel}, no)
+            step = {"do": "click", "selector": sel}
+            if re.search(r"save|submit|confirm|finish|\bpost\b", sel, re.I):
+                step["commit"] = True
+                self.warn(no, f"`{sel}` looks like the Save button: marked commit (practice mode stops here). Check it is the REAL Save, or fix with --commit N")
+            self.add(step, no)
         elif meth in ("fill", "press_sequentially", "type"):
             v = self.val(args[0], sub=False)
             low = sel.lower()
@@ -272,6 +276,7 @@ def main(argv=None):
     ap.add_argument("--map", action="append", default=[], metavar="VALUE=TEMPLATE")
     ap.add_argument("--base-url")
     ap.add_argument("--wrap", action="append", default=[], metavar="lines|sizes=A-B")
+    ap.add_argument("--commit", action="append", type=int, default=[], metavar="N", help="mark original step number N as the Save click")
     ap.add_argument("--into")
     ap.add_argument("--section", default="entry", choices=["login", "open_new", "entry", "readback.steps"])
     a = ap.parse_args(argv)
@@ -281,6 +286,14 @@ def main(argv=None):
         maps[k] = v
     code = Path(a.recording).read_text(encoding="utf-8")
     c = convert(code, maps, a.base_url)
+    for n in a.commit:
+        c.steps[n - 1]["commit"] = True
+    if a.section != "entry":                       # only the entry form has a Save; a Login button must never stop practice runs or be treated as one
+        for st in c.steps:
+            st.pop("commit", None)
+    elif not any(st.get("commit") for st in c.steps):
+        c.warnings.append('NO step is marked as the Save click. Add --commit N (N = the step number of the Save click in the listing). '
+                          "Without it the adapter is refused: practice mode would really save orders.")
     specs = []
     for w in a.wrap:
         over, _, rng = w.partition("=")

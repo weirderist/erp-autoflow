@@ -81,3 +81,15 @@ def render_doc(doc, max_pages=3, max_lines=120):
         if len(lines) > len(shown):
             parts.append(f"... ({len(lines) - len(shown)} lines omitted)")
     return "\n".join(parts)
+
+
+def mask_text(s, extra=()):
+    """Free text (e.g. an existing recipe written as JSON) with the hidden terms, and `extra` words such as the buyer's name, replaced by [X]."""
+    terms = list(load_terms())
+    for e in extra:
+        e = (e or "").strip()
+        if e:
+            terms.append(e)
+            terms += [w for w in re.split(r"\W+", e) if len(w) >= 3]
+    rx = _terms_rx(sorted(set(terms), key=len, reverse=True))
+    return rx.sub("[X]", s) if rx else s

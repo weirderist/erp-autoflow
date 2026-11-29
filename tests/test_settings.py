@@ -12,7 +12,7 @@ def test_settings_roundtrip(root, tmp_path):
     c = TestClient(create_app(eng, start_threads=False))
     v = c.get("/api/settings").json()
     assert v["erp"]["password_set"] is False
-    inbox = tmp_path / "Desktop" / "ERP Inbox"
+    inbox = tmp_path.parent / (tmp_path.name + "_desk") / "ERP Inbox"      # outside the program folder, like a real Desktop folder
     r = c.post("/api/settings", json={"inbox_dir": str(inbox), "delay_s": 2.5, "batch_gap_seconds": 90,
                                       "erp": {"url": "http://erp.local", "user": "u1", "password": "s3cret"}})
     assert r.status_code == 200, r.text
@@ -29,6 +29,11 @@ def test_settings_roundtrip(root, tmp_path):
     assert c.post("/api/settings", json={"batch_gap_seconds": 1}).status_code == 400
     assert c.post("/api/settings", json={"inbox_dir": "relative/path"}).status_code == 400
     assert c.post("/api/settings", json={"inbox_dir": str(paths.QUEUE / "x")}).status_code == 400
+    # a folder that would sweep up the program's own files or somebody's whole Documents is refused
+    from pathlib import Path
+    for bad in (paths.ROOT, paths.ROOT.parent, Path(paths.ROOT.anchor), Path.home(), Path.home() / "Documents", paths.QUEUE, paths.ARCHIVE, paths.SITE,
+                paths.ROOT / "some_other_folder"):
+        assert c.post("/api/settings", json={"inbox_dir": str(bad)}).status_code == 400, bad
     # a dropped PDF in the new inbox is picked up
     (inbox / "x.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
     import os, time

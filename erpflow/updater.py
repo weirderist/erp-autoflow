@@ -8,6 +8,9 @@ moves forward only when a version has been tested; fast-forward only, so the PC 
 """
 import json
 import os
+import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -35,6 +38,65 @@ def _git(root, *args, timeout=60):
     if r.returncode != 0:
         raise UpdateError((r.stderr or r.stdout).strip()[:300] or f"git {args[0]} failed")
     return r.stdout.strip()
+
+
+def _git_bytes(root, *args, timeout=120):
+    """stdout of a git command as raw bytes (a patch must be saved exactly, not decoded and re-encoded)."""
+    try:
+        r = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=timeout)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        raise UpdateError(f"git failed: {e}")
+    if r.returncode != 0:
+        raise UpdateError((r.stderr or b"").decode("utf-8", "replace").strip()[:300] or f"git {args[0]} failed")
+    return r.stdout
+
+
+def signers_file():
+    return paths.SITE / "allowed_signers"
+
+
+def verify_release(root, ref):
+    """Optional protection against a stolen GitHub account: when site/allowed_signers exists, the newest commit of the release branch
+    must be signed by one of those keys (git SSH signing, see docs/RELEASING.md). No file = not checked (reported, never silent)."""
+    f = signers_file()
+    if not f.exists():
+        return "not checked"
+    try:
+        _git(root, "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={f}", "verify-commit", ref)
+        return "signed"
+    except UpdateError as e:
+        raise UpdateError(f"the newest release is NOT signed by a trusted key, so it was not installed ({e})")
+
+
+def _schema_at(root, rev):
+    """SCHEMA_VERSION of the program as it was at git revision `rev` (None when it cannot be told)."""
+    try:
+        m = re.search(r"^SCHEMA_VERSION\s*=\s*(\d+)", _git(root, "show", f"{rev}:erpflow/db.py"), re.M)
+        return int(m.group(1)) if m else None
+    except UpdateError:
+        return None
+
+
+def _stored_schema():
+    f = paths.DATA / "queue.db"
+    if not f.exists():
+        return None
+    try:
+        c = sqlite3.connect(f"file:{f.as_posix()}?mode=ro", uri=True, timeout=10)
+        try:
+            r = c.execute("SELECT v FROM kv WHERE k='schema_version'").fetchone()
+            return int(json.loads(r[0])) if r else None
+        finally:
+            c.close()
+    except (sqlite3.DatabaseError, ValueError):
+        return None
+
+
+def _requirements_changed(root, a, b):
+    try:
+        return _git(root, "diff", "--name-only", a, b, "--", "requirements.txt") != ""
+    except UpdateError:
+        return False
 
 
 def version(root=None):
@@ -71,7 +133,8 @@ def check(root=None, branch=BRANCH):
     cur_branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
     state = ("diverged" if ahead and behind else "ahead" if ahead else "other_branch" if cur_branch != branch else "dirty" if _dirty(root) else "clean")
     changes = _git(root, "log", "--format=%s", "-n", "15", f"HEAD..{REMOTE}/{branch}").splitlines() if behind else []
-    return {"available": head != remote or state != "clean", "state": state,
+    return {"available": head != remote or state != "clean", "state": state, "signature": "required" if signers_file().exists() else "not checked",
+            
             "diverged": ahead > 0 and behind > 0, "behind": behind, "ahead": ahead,
             "current": version(root), "latest": latest, "changes": changes, "up_to_date": head == remote}
 
@@ -105,12 +168,20 @@ def _preserve(root, ts):
     """Before this PC is brought back in line with the release: keep whatever differs, so nothing is ever lost.
     Edited program files -> data/local_changes/<ts>.patch ; own commits -> branch local-backup-<ts>."""
     kept = []
+    d = paths.DATA / "local_changes"
     if _dirty(root):
-        d = paths.DATA / "local_changes"
         d.mkdir(parents=True, exist_ok=True)
         patch = d / f"{ts}.patch"
-        patch.write_text(_git(root, "diff", "HEAD"), encoding="utf-8")
+        patch.write_bytes(_git_bytes(root, "diff", "--binary", "HEAD"))          # bytes in, bytes out: line endings and odd characters survive
         kept.append(str(patch))
+    extra = [x for x in _git_bytes(root, "ls-files", "--others", "--exclude-standard", "-z").decode("utf-8", "replace").split("\0") if x]
+    if extra:                                                                       # new files that git does not track yet
+        for x in extra:
+            src, dst = Path(root) / x, d / f"{ts}-untracked" / x
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        kept.append(str(d / f"{ts}-untracked"))
     try:
         _git(root, "branch", f"local-backup-{ts}", "HEAD")
         kept.append(f"branch local-backup-{ts}")
@@ -134,9 +205,11 @@ def apply(root=None, busy=lambda: None, db=None, branch=BRANCH, pip=_pip, selfch
                 "diverged": "this PC and the release have both changed", "other_branch": f"this PC is not on the '{branch}' branch"}[info["state"]]
         raise UpdateError(f"{what}. Replacing this PC's version with the release is possible; what differs is saved first and nothing of your own data "
                           "(buyers, formats, ERP login, history) is touched.", converge_needed=True)
+    sig = verify_release(root, f"{REMOTE}/{branch}")
     old = _git(root, "rev-parse", "HEAD")
     back_to = cur_branch_name(root, old)
     ts = time.strftime("%Y%m%d-%H%M%S")
+    db_backup = None
     if db is not None:
         try:
             (paths.DATA / "backups").mkdir(parents=True, exist_ok=True)
@@ -145,16 +218,19 @@ def apply(root=None, busy=lambda: None, db=None, branch=BRANCH, pip=_pip, selfch
             with db.lock:
                 db.conn.backup(tgt)
             tgt.close()
+            db_backup = str(paths.DATA / "backups" / f"pre-update-{ts}.db")
         except Exception as e:                       # a failed backup must stop the update: the database is the one irreplaceable thing
             raise UpdateError(f"could not back up the database first, nothing was changed: {e}")
     kept = _preserve(root, ts) if info["state"] != "clean" else []
+    new_reqs = False
     try:
         if info["state"] == "clean":
             _git(root, "merge", "--ff-only", f"{REMOTE}/{branch}")
         else:
             _git(root, "checkout", "-f", "-B", branch, f"{REMOTE}/{branch}")
         changed = _git(root, "diff", "--name-only", old, "HEAD").splitlines()
-        if any(c.startswith("requirements") for c in changed):
+        new_reqs = any(c.startswith("requirements") for c in changed)
+        if new_reqs:
             pip(root)
         if selfcheck:
             selfcheck()
@@ -167,8 +243,14 @@ def apply(root=None, busy=lambda: None, db=None, branch=BRANCH, pip=_pip, selfch
             _git(root, "checkout", "-f", "-B", back_to, old)
         except UpdateError:
             _git(root, "reset", "--hard", old)
-        raise UpdateError(f"update undone, the old version is back. Reason: {e}")
-    h = _history(); h.append({"from": old, "to": _git(root, "rev-parse", "HEAD"), "ts": time.time(), "version": version(root), "kept": kept}); _save_history(h)
+        warn = ""
+        try:                                              # packages installed for the new version are put back to what the old version needs
+            if new_reqs:
+                pip(root)
+        except Exception as pe:
+            warn = f" (could not reinstall the old packages: {pe})"
+        raise UpdateError(f"update undone, the old version is back. Reason: {e}{warn}")
+    h = _history(); h.append({"from": old, "to": _git(root, "rev-parse", "HEAD"), "ts": time.time(), "version": version(root), "kept": kept, "db_backup": db_backup, "signature": sig}); _save_history(h)
     msg = f"Updated to version {version(root)}."
     if kept:
         msg += " What differed on this PC was saved: " + "; ".join(kept) + "."
@@ -184,7 +266,10 @@ def cur_branch_name(root, commit):
         return BRANCH
 
 
-def rollback(root=None, busy=lambda: None):
+def rollback(root=None, busy=lambda: None, restore_data=False, pip=_pip):
+    """Back to the version before the last update. If that update changed the DATA format, the older program could not read this PC's
+    data: that is refused unless restore_data=True, which puts back the database as it was just before the update (orders entered since
+    then are NOT in it; the current database is kept aside)."""
     root = Path(root or paths.CODE_ROOT)
     why = busy()
     if why:
@@ -194,10 +279,38 @@ def rollback(root=None, busy=lambda: None):
         raise UpdateError("there is no earlier version recorded on this PC")
     if _dirty(root):
         raise UpdateError("program files were changed on this PC: nothing was changed")
-    last = h.pop()
+    last = h[-1]
+    stored, older = _stored_schema(), _schema_at(root, last["from"])
+    restore_from = None
+    if stored is not None and older is not None and stored > older:
+        bk = last.get("db_backup")
+        if not restore_data:
+            raise UpdateError("the last update changed how data is stored, so the older version could not read this PC's data. "
+                              "Going back is only possible by also putting back the data as it was before the update, which loses everything "
+                              "entered since. If you really want that: rollback.bat --restore-data (the current data is kept aside).")
+        if not bk or not Path(bk).exists():
+            raise UpdateError("the data from before the update is not available any more, so going back is not possible. Nothing was changed.")
+        restore_from = Path(bk)
+    old_reqs = _requirements_changed(root, last["from"], "HEAD")
+    if restore_from:
+        db = paths.DATA / "queue.db"
+        aside = paths.DATA / f"queue-before-rollback-{time.strftime('%Y%m%d-%H%M%S')}.db"
+        shutil.copy2(db, aside)
+        for ext in ("", "-wal", "-shm"):
+            if Path(str(db) + ext).exists():
+                Path(str(db) + ext).unlink()
+        shutil.copy2(restore_from, db)
     _git(root, "reset", "--hard", last["from"])
+    h.pop()
     _save_history(h)
-    return {"version": version(root), "message": f"Back to version {version(root)}. (Do not update again until the developer says so.)"}
+    note = ""
+    if old_reqs:                                             # the packages of the newer version are replaced by what this version needs
+        try:
+            pip(root)
+        except Exception as e:
+            note = f" The old packages could not be reinstalled ({e}): run setup.bat."
+    return {"version": version(root), "message": f"Back to version {version(root)}. (Do not update again until the developer says so.)" + note +
+            (f" The data from before the update was put back; the newer data is in {aside.name}." if restore_from else "")}
 
 
 def main(argv=None):
@@ -223,7 +336,7 @@ def main(argv=None):
         elif cmd == "apply":
             print(apply(busy=busy, db=db, converge="--converge" in argv)["message"])
         elif cmd == "rollback":
-            print(rollback(busy=busy)["message"])
+            print(rollback(busy=busy, restore_data="--restore-data" in argv)["message"])
         else:
             print("usage: python -m erpflow.updater check|apply|rollback")
             return 2

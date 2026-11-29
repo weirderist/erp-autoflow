@@ -18,6 +18,26 @@ from .engine import Engine
 FILE_LIST = "id,batch_id,name,status,reason,format_id,cluster_id,source_type,match_score,pages,buyer,edited,first_seen,updated"
 
 
+def inbox_problem(p):
+    """Why this folder cannot be the inbox (None = fine). The inbox must be its own folder: every PDF found anywhere inside it is MOVED away."""
+    r = p.resolve()
+    root = paths.ROOT.resolve()
+    home = Path.home().resolve()
+    if r == Path(r.anchor):
+        return "The inbox cannot be a whole drive: make a new folder for it."
+    if r == home or r.parent == home and r.name.lower() in ("desktop", "documents", "downloads", "onedrive", "pictures", "music", "videos"):
+        return "That folder is too broad (every PDF inside it would be moved). Make a new folder, e.g. 'ERP Inbox', and use that."
+    if r == root or r in root.parents:
+        return "The inbox cannot be the program folder or a folder that contains it."
+    for name, d in (("queue", paths.QUEUE), ("data", paths.DATA), ("archive", paths.ARCHIVE), ("site", paths.SITE), ("config", paths.CONFIG)):
+        d = d.resolve()
+        if r == d or d in r.parents or r in d.parents:
+            return f"The inbox cannot be inside, or contain, the {name} folder of the program."
+    if root in r.parents and r != (root / "inbox").resolve():
+        return "Inside the program folder only its own 'inbox' folder can be the inbox."
+    return None
+
+
 def create_app(engine=None, start_threads=True):
     eng = engine or Engine()
 
@@ -28,6 +48,7 @@ def create_app(engine=None, start_threads=True):
         yield
         eng.shutdown()
 
+    ok_hosts = ("127.0.0.1", "localhost") + (("testserver",) if not start_threads else ())    # 'testserver' exists only in the test client
     app = FastAPI(title="ERP Autoflow", lifespan=lifespan)
     app.state.engine = eng
     db = eng.db
@@ -37,12 +58,12 @@ def create_app(engine=None, start_threads=True):
         """Only this PC's own window may talk to the program. A web page from another site (or DNS rebinding) is refused:
         the Host header must be this PC, and a POST with an Origin from another site is never accepted."""
         host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
-        if host not in ("127.0.0.1", "localhost", "testserver"):
+        if host not in ok_hosts:
             return JSONResponse({"detail": "not allowed"}, status_code=403)
         origin = request.headers.get("origin")
         if origin and request.method not in ("GET", "HEAD", "OPTIONS"):
             oh = (urlparse(origin).hostname or "").lower()
-            if oh not in ("127.0.0.1", "localhost", "testserver"):
+            if oh not in ok_hosts:
                 return JSONResponse({"detail": "not allowed"}, status_code=403)
         return await call_next(request)
 
@@ -221,8 +242,9 @@ def create_app(engine=None, start_threads=True):
                 p = Path(d)
                 if not p.is_absolute():
                     raise HTTPException(400, "The inbox folder must be a full path, e.g. C:\\Users\\Name\\Desktop\\ERP Inbox")
-                if p.resolve() in (paths.QUEUE.resolve(), paths.DATA.resolve()) or paths.QUEUE.resolve() in p.resolve().parents or paths.DATA.resolve() in p.resolve().parents:
-                    raise HTTPException(400, "The inbox cannot be inside the queue or data folder")
+                bad = inbox_problem(p)
+                if bad:
+                    raise HTTPException(400, bad)
                 try:
                     p.mkdir(parents=True, exist_ok=True)
                 except OSError as e:

@@ -90,7 +90,8 @@ def build_request(kind, doc, existing=None, problems=None):
     ]
     if kind in ("variant", "repair") and existing is not None:
         p += ["", "AN EXISTING RECIPE FOR A SIMILAR TEMPLATE (adjust it to the page below; keep what still fits):",
-              json.dumps(existing.model_dump(include=set(RecipeDraft.model_fields)), separators=(",", ":"))]
+              mask.mask_text(json.dumps({**existing.model_dump(include=set(RecipeDraft.model_fields)), "buyer": "[X]"}, separators=(",", ":")),
+                             extra=(existing.buyer,))]       # the saved recipe holds the real buyer name and heading words: hide them like the page text
     if kind == "repair" and problems:
         p += ["", "THE EXISTING RECIPE FAILED ON THIS DOCUMENT WITH:"] + [f"- {x}" for x in problems[:8]]
     p += ["", "MASKED PAGE TEXT", text]
@@ -132,6 +133,8 @@ def find_binary():
     """Path of the claude executable. On Windows prefer the native claude.exe: an npm claude.cmd shim re-parses the
     command line with cmd.exe, which mangles the JSON arguments."""
     name = settings.load()["claude"]["binary"]
+    if os.path.isabs(name):                          # an exact path is used as given, never searched for
+        return name if os.path.exists(name) else None
     if os.name == "nt" and not name.lower().endswith((".exe", ".cmd", ".bat")):
         found = shutil.which(name + ".exe")
         if found:

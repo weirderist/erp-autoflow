@@ -6,6 +6,7 @@ Problem kinds decide where a file goes:
   ocr         a value from a scan is below the confidence limit -> a person looks
   duplicate   this purchase order was already entered or is already in the queue -> a person looks
 """
+import json
 import re
 
 from . import settings
@@ -89,21 +90,13 @@ def validate(ex, fields_cfg=None, db=None, file_id=None, format_id=None):
     if db is not None:
         key = po_key(h, cfg)
         if key:
-            done = db.one("SELECT file_id, mode FROM entries WHERE po_key=? AND ok=1 AND mode='live' AND file_id IS NOT ?", (key, file_id))
+            done = already_in_erp(db, key, file_id, cfg)
             if done:
-                probs.append(_p("duplicate", "header.po_number", f"this purchase order was already entered (file #{done['file_id']})"))
+                probs.append(_p("duplicate", "header.po_number", f"this purchase order was already entered, or Save was pressed for it (file #{done}): it may be in the ERP"))
             else:
-                q = db.one("SELECT id FROM files WHERE id IS NOT ? AND status IN ('ready','entering','entered') AND extracted_json LIKE ?",
-                           (file_id, "%" + str(h.get("po_number")).replace("%", "") + "%"))
+                q = queued_twin(db, key, h, file_id, cfg)
                 if q:
-                    other = db.one("SELECT extracted_json FROM files WHERE id=?", (q["id"],))
-                    try:
-                        import json
-                        oh = json.loads(other["extracted_json"])["header"]
-                        if po_key(oh, cfg) == key:
-                            probs.append(_p("duplicate", "header.po_number", f"same purchase order is already in the queue (file #{q['id']})"))
-                    except Exception:
-                        pass
+                    probs.append(_p("duplicate", "header.po_number", f"same purchase order is already in the queue (file #{q})"))
     if db is not None:
         fid = format_id
         if not fid and file_id:
@@ -113,6 +106,33 @@ def validate(ex, fields_cfg=None, db=None, file_id=None, format_id=None):
             from . import rules
             probs.extend(rules.check(db, fid, ex))
     return probs
+
+
+def already_in_erp(db, key, file_id, cfg=None):
+    """File id of ANOTHER file whose Save was pressed (live) for this purchase order, even when its read-back failed or it was
+    interrupted: the order may exist in the ERP. None = no such file."""
+    r = db.one("SELECT file_id FROM entries WHERE po_key=? AND mode='live' AND (ok=1 OR committed=1) AND file_id IS NOT ? LIMIT 1", (key, file_id))
+    if r:
+        return r["file_id"]
+    for row in db.all("SELECT DISTINCT f.id, f.extracted_json FROM line_commits lc JOIN files f ON f.id=lc.file_id WHERE f.id IS NOT ?", (file_id,)):
+        try:
+            if po_key(json.loads(row["extracted_json"])["header"], cfg) == key:
+                return row["id"]              # a Save was started for it (power cut or crash before the result was written)
+        except Exception:
+            continue
+    return None
+
+
+def queued_twin(db, key, h, file_id, cfg=None):
+    """Another file in the queue (ready / being entered / entered) with the same PO key. Every candidate is checked, not just the first."""
+    like = "%" + str(h.get("po_number")).replace("%", "") + "%"
+    for q in db.all("SELECT id, extracted_json FROM files WHERE id IS NOT ? AND status IN ('ready','entering','entered') AND extracted_json LIKE ?", (file_id, like)):
+        try:
+            if po_key(json.loads(q["extracted_json"])["header"], cfg) == key:
+                return q["id"]
+        except Exception:
+            continue
+    return None
 
 
 def worst(probs):

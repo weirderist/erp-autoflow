@@ -39,6 +39,7 @@ DEFAULTS = {
         "browser_channel": "chrome",   # chrome | msedge | "" (bundled chromium)
         "headless": False,
         "step_timeout_ms": 15000,
+        "pause_after_first_live": True,   # the first real order after the adapter changed is entered ALONE, then the batch pauses so a person can check it in the ERP
         "pause_on_failure": True,
         "adapter_config": "config/erp_adapter.json",
     },

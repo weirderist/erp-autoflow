@@ -51,7 +51,16 @@ Nothing to type: **Settings > Updates > Check for updates > Update now** (or dou
 
 If the PC's program files were edited, or it sits on another version or branch, the update says so and offers "Replace with the latest release": what differed is first saved (`data\local_changes\*.patch`, or a `local-backup-*` branch), then the PC is made identical to the release. Data is never touched.
 
-`rollback.bat` returns to the version before the last update.
+`rollback.bat` returns to the version before the last update. If that update changed how data is stored, the older version could not read this PC's data: rollback then refuses and says so. `rollback.bat --restore-data` goes back AND puts back the database from just before the update (orders entered since are not in it; the newer database is kept as `data\queue-before-rollback-*.db`, so check the ERP before entering anything).
+
+## Signed releases (recommended: the PC runs whatever is on the `release` branch)
+Anyone who can push to `release` can run code on the company PC, so protect the GitHub account (two-factor login) and, better, sign releases:
+```
+git config gpg.format ssh
+git config user.signingkey C:/Users/<you>/.ssh/id_ed25519.pub
+git commit --allow-empty -S -m "release 0.4.1"        (the last commit on `release` must be signed)
+```
+Put one line `you@example.com <the public key>` in `site\allowed_signers` on the company PC. From then on the updater installs a release only if its newest commit is signed by that key. Without that file nothing is checked (Settings > Updates says so).
 
 ## If something is wrong on site
 `check_this_pc.bat` shows what does not fit. A hotfix goes: fix on `main` at home, merge to `erp-site`, test, fast-forward `release`, update on site. Never edit program files on the company PC.

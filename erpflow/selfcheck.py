@@ -5,6 +5,7 @@ every approved format loads, the database opens and is not newer than the progra
 """
 import json
 import sys
+from pathlib import Path
 
 from . import paths, settings
 
@@ -17,19 +18,10 @@ def problems():
         out.append(f"settings: {e}")
     f = settings.resolve(settings.load()["entry"]["adapter_config"]) if not out else None
     if f is not None and f.exists():
-        from .erp.dsl import STEP_TYPES
+        from .erp.dsl import adapter_problems
         try:
             cfg = json.loads(f.read_text(encoding="utf-8"))
-
-            def walk(steps, where):
-                for i, st in enumerate(steps or []):
-                    if st.get("do") not in STEP_TYPES:
-                        out.append(f"{f.name}: {where} step {i + 1}: unknown step type {st.get('do')!r} (this version does not know it)")
-                    walk(st.get("steps"), f"{where}/for_each")
-            for sec in ("open_new", "entry"):
-                walk(cfg.get(sec), sec)
-            walk((cfg.get("login") or {}).get("steps"), "login")
-            walk((cfg.get("readback") or {}).get("steps"), "readback")
+            out += [f"{f.name}: {m}" for m in adapter_problems(cfg)]
         except Exception as e:
             out.append(f"{f.name}: cannot be read ({e})")
     try:
@@ -42,9 +34,26 @@ def problems():
     except Exception as e:
         out.append(f"formats: {e}")
     try:
-        from .db import DB
-        paths.ensure_dirs()
-        DB().conn.close()
+        # The real database is only READ. Opening it with the new code would stamp the new data version into it, and a self-check that then
+        # fails (and is undone) would leave data the old program refuses to open. A COPY is opened instead, with the new code.
+        import shutil
+        import sqlite3
+        import tempfile
+        from .db import DB, SCHEMA_VERSION
+        src = paths.DATA / "queue.db"
+        if src.exists():
+            ro = sqlite3.connect(f"file:{src.as_posix()}?mode=ro", uri=True, timeout=15)
+            try:
+                r = ro.execute("SELECT v FROM kv WHERE k='schema_version'").fetchone()
+                if r and int(json.loads(r[0])) > SCHEMA_VERSION:
+                    out.append("database: the data was written by a newer version than this program")
+                with tempfile.TemporaryDirectory() as td:
+                    tmp = sqlite3.connect(str(Path(td) / "queue.db"))
+                    ro.backup(tmp)
+                    tmp.close()
+                    DB(Path(td) / "queue.db").conn.close()
+            finally:
+                ro.close()
     except Exception as e:
         out.append(f"database: {e}")
     try:

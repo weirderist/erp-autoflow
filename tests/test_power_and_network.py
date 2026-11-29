@@ -33,7 +33,7 @@ def world(root):
     pytest.importorskip("playwright.sync_api")
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     cfg = json.loads((paths.CONFIG / "settings.json").read_text())
-    cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "browser_channel": "",
+    cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "pause_after_first_live": False, "browser_channel": "",
                                  "step_timeout_ms": 2500, "network_wait_s": 1})
     (paths.CONFIG / "settings.json").write_text(json.dumps(cfg)); settings._cache.update(mtime=None, value=None, root=None)
     shutil.copy(CODE / "config" / "examples" / "multiscreen_like.json", paths.CONFIG / "erp_adapter.json")
@@ -127,7 +127,7 @@ def test_emergency_stop_between_lines_keeps_progress(world):
         def hook(state, n):
             h(state, n)
             if state == "saved" and n == 2:
-                eng.abort.set()
+                eng.batch_stop()                       # the real button: batch -> stopped AND the stop flag
         return hook
     eng._line_hook = hook_factory
     run_until_idle(eng, 1)
@@ -135,13 +135,14 @@ def test_emergency_stop_between_lines_keeps_progress(world):
     assert f["status"] == "needs_review" and "2 of 4 line(s)" in f["reason"], f
     assert erp_lines() == [L["style"] for L in t["lines"][:2]]
     eng._line_hook = base_hook
-    eng.abort.clear()
+    assert eng.run_state() == "stopped"
+    eng.batch_continue()
     eng.review_file(f["id"], "approve")
     run_until_idle(eng)
     assert file_row(eng)["status"] == "entered" and erp_lines() == [L["style"] for L in t["lines"]]
 
 
-def test_outage_before_anything_is_saved_retries_on_resume(world):
+def test_outage_at_the_save_click_goes_to_a_person_and_nothing_is_lost(world):
     eng, port, t, erp_lines = world
     post(port, "/mock-erp2/api/chaos", {"mode": "drop_before", "after": 0})        # the very first Save fails: nothing reaches the ERP
     run_until_idle(eng, 1)

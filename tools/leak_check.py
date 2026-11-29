@@ -122,7 +122,14 @@ def scan_range(rng, terms):
 
 def scan_tree(terms):
     out = []
-    for f in sorted(ROOT.rglob("*")):
+    try:    # only what git could track: files that .gitignore already excludes (.env, site/, data/ ...) are not a risk
+        listed = git("ls-files", "--cached", "--others", "--exclude-standard").splitlines()
+        files = sorted(ROOT / x for x in listed if x)
+    except Exception:
+        files = []
+    if not files:           # not a git folder: scan everything
+        files = sorted(ROOT.rglob("*"))
+    for f in files:
         rel = f.relative_to(ROOT)
         if not f.is_file() or any(part in SKIP_DIRS for part in rel.parts):
             continue

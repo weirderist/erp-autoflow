@@ -58,7 +58,7 @@ def test_recording_drives_mock_erp(root):
     pytest.importorskip("playwright.sync_api")
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     cfg = json.loads((paths.CONFIG / "settings.json").read_text())
-    cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "browser_channel": "", "step_timeout_ms": 6000})
+    cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "pause_after_first_live": False, "browser_channel": "", "step_timeout_ms": 6000})
     (paths.CONFIG / "settings.json").write_text(json.dumps(cfg)); settings._cache.update(mtime=None, value=None, root=None)
     truth = ms.build(paths.INBOX, [("a1.pdf", "acme", 1, 3, False), ("a2.pdf", "acme", 2, 3, False)])
     po1, ln = truth["a1.pdf"]["head"]["po_number"], truth["a1.pdf"]["lines"][0]
@@ -78,7 +78,8 @@ page.get_by_role("button", name="OK").click()
 '''
     maps = {po1: "{po_number}", ln["style"]: "{style}"}
     c = sfc.convert(rec, maps, base)
-    assert all("stays a fixed text" in w for w in c.warnings), c.warnings      # the quantity is replaced by hand below
+    assert all("stays a fixed text" in w or "looks like the Save button" in w for w in c.warnings), c.warnings   # the quantity is replaced by hand below
+    assert any(st.get("commit") for st in c.steps)                                                          # the Save click is found by the converter itself
     idx = {i: s for i, s in enumerate(c.steps, 1)}
     qty_step = next(i for i, s in idx.items() if s.get("then_press") == "Tab")
     st = c.steps

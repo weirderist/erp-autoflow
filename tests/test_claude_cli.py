@@ -9,7 +9,7 @@ import pytest
 from conftest import fixture_draft
 
 import make_samples as ms
-from erpflow import claude_cli, paths, pdfread
+from erpflow import claude_cli, paths, pdfread, settings
 from erpflow.db import DB
 
 FAKE = r'''#!{py}
@@ -37,9 +37,16 @@ elif mode == "list":
 def fake(root, tmp_path, monkeypatch):
     b = tmp_path / "bin"
     b.mkdir()
-    exe = b / "claude"
-    exe.write_text(FAKE.format(py=sys.executable))
-    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    script = b / "fake_claude.py"
+    script.write_text(FAKE.format(py=sys.executable))
+    if os.name == "nt":                       # Windows cannot run a script without an extension: use a .cmd wrapper
+        exe = b / "fake_claude.cmd"
+        exe.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+    else:
+        exe = script
+        exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    # the settings point at this exact file, so the REAL claude on PATH can never be called by a test
+    settings.save_local({"claude": {"binary": str(exe)}})
     reply = tmp_path / "reply.json"
     reply.write_text(json.dumps(fixture_draft("acme").model_dump()))
     log = tmp_path / "log.json"

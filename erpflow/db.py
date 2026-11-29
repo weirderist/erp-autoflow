@@ -68,6 +68,10 @@ def _quick_check(path):
             return c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         finally:
             c.close()
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e).lower() or "busy" in str(e).lower():
+            return True                       # another copy is writing: the file is healthy, only busy. Never replace it.
+        return False
     except sqlite3.DatabaseError:
         return False
 
@@ -76,8 +80,10 @@ class DB:
     def __init__(self, path=None):
         self.path = str(path or (paths.DATA / "queue.db"))
         self.recovered_from = None
+        self.damaged = False                 # True when the file was damaged (restored from a backup, or started empty)
         if os.path.exists(self.path) and not _quick_check(self.path):          # damaged by a power cut: put the newest backup in its place
             bk = sorted(glob.glob(os.path.join(os.path.dirname(self.path), "backups", "queue-*.db")))
+            self.damaged = True
             os.replace(self.path, self.path + ".damaged")
             for ext in ("-wal", "-shm"):
                 if os.path.exists(self.path + ext):
@@ -96,6 +102,8 @@ class DB:
             if "batch_id" not in cols:                       # database made before batches existed
                 self.conn.execute("ALTER TABLE files ADD COLUMN batch_id TEXT")
             self.conn.execute("CREATE INDEX IF NOT EXISTS ix_files_batch ON files(batch_id)")
+            if "committed" not in [r[1] for r in self.conn.execute("PRAGMA table_info(entries)")]:
+                self.conn.execute("ALTER TABLE entries ADD COLUMN committed INTEGER DEFAULT 0")    # 1 = the Save click happened (or may have)
         stored = self.kv_get("schema_version", 0)
         if stored > SCHEMA_VERSION:
             raise DataNewerThanProgram(f"This PC's data was written by a newer version of the program (data version {stored}, program {SCHEMA_VERSION}). "

@@ -43,6 +43,8 @@ ACTIVE_PROPOSAL = ("waiting", "running", "needs_paste", "awaiting_approval")
 
 
 FIRST_REVIEW = "new format"
+RESTORE_NOTE = ("the database was restored from a backup, so the program does not know if this order was already entered in the last "
+                "minutes. Look in the ERP: if it is there, Skip this file; if not, approve it.")
 
 
 class _CopiedButNotRemoved(OSError):
@@ -62,6 +64,24 @@ def _safe_move(src, dest):
         except OSError:
             time.sleep(0.2)
     raise _CopiedButNotRemoved(str(src))
+
+
+def _same_line(line, erp_row):
+    """Does this ERP row show this typed line? Only the columns that are read back can be compared; with none in common the answer is NO."""
+    common = [k for k in line if not k.startswith("_") and k != "sizes" and k in erp_row]
+    if not common:
+        return False
+    return not compare_values({"header": {}, "lines": [{k: line[k] for k in common}]}, {"lines": [{k: erp_row[k] for k in common}]})
+
+
+def _line_key(L):
+    from .erp.base import _canon
+    out = {}
+    for k, v in L.items():
+        if k.startswith("_"):
+            continue
+        out[k] = json.dumps({str(a): _canon(b) for a, b in sorted((v or {}).items())}, sort_keys=True) if isinstance(v, dict) else _canon(v)
+    return out
 
 
 def _stamp(ts):
@@ -86,6 +106,8 @@ class Engine:
         if getattr(self.db, "recovered_from", None):
             self.db.event("error", f"the database was damaged (power cut?) and was restored from {self.db.recovered_from}: check the last orders in the ERP")
         self._recover()
+        if getattr(self.db, "damaged", False):
+            self._hold_after_restore()
         self._adopt_orphans()
         self._last_backup = 0
         self._undeletable = set()
@@ -222,6 +244,27 @@ class Engine:
         if self.db.run("UPDATE batches SET status='paused', pause_reason='the program was restarted' WHERE status='running'").rowcount:
             self.db.event("warn", "the program was restarted: the batch is PAUSED, press Resume to continue")
 
+    # After a damaged database was replaced by an older backup (or by an empty one) the program no longer KNOWS which orders it entered
+    # in the last minutes (or ever). Every file that could still be typed is therefore held for a person to look at first.
+    def _hold_ids(self):
+        v = self.db.kv_get("restore_hold")
+        return set(v) if isinstance(v, list) else set()
+
+    def _hold_set(self, ids):
+        self.db.kv_set("restore_hold", sorted(ids))
+
+    def _hold_after_restore(self):
+        ids = self._hold_ids()
+        rows = self.db.all("SELECT id, status FROM files WHERE status IN ('new','needs_format','needs_review','ready','entering','failed')")
+        for r in rows:
+            ids.add(r["id"])
+            if r["status"] in ("ready", "entering"):
+                self.db.set_file(r["id"], "needs_review", reason=RESTORE_NOTE)
+        self._hold_set(ids)
+        self.db.run("UPDATE batches SET status='paused', pause_reason='the database was restored from a backup: check the ERP, then approve each order' "
+                    "WHERE status='running'")
+        self.db.event("error", "database restored: every file that could still be entered was held for a person to check", None)
+
     def _adopt_orphans(self):
         """After a power cut a PDF can sit in queue/<batch>/ without a database row (moved, but not registered yet): register it now.
         Half-copied *.part files are removed."""
@@ -251,7 +294,9 @@ class Engine:
                 if dup:
                     self.db.insert("files", status="duplicate_file", reason=f"identical to file #{dup['id']}", **row)
                 else:
-                    self.db.insert("files", status="new", **row)
+                    new_id = self.db.insert("files", status="new", **row)
+                    if self.db.kv_get("restore_hold") is not None and isinstance(new_id, int):
+                        self._hold_set(self._hold_ids() | {new_id})          # found after a restore: it may already be in the ERP
                 n += 1
         if n:
             self.db.event("warn", f"{n} PDF(s) in the queue folder were not registered (the PC stopped in between): registered now")
@@ -264,6 +309,8 @@ class Engine:
         for p in sorted(paths.INBOX.rglob("*")):
             if p.suffix.lower() != ".pdf" or not p.is_file():
                 continue
+            if any(d.resolve() in p.resolve().parents for d in (paths.QUEUE, paths.ARCHIVE, paths.DATA, paths.SITE)):
+                continue                                     # never pick up the program's own folders, whatever the inbox is set to
             if time.time() - p.stat().st_mtime < 2:          # still being copied
                 continue
             try:
@@ -581,6 +628,12 @@ class Engine:
             ex = json.loads(f["extracted_json"])
             edited = False
             if values:
+                old_lines = ex["lines"]
+                for n, v in self._line_state(fid).items():                       # lines already saved (or maybe saved) in the ERP
+                    if n and (n > len(values["lines"]) or n > len(old_lines) or _line_key(values["lines"][n - 1]) != _line_key(old_lines[n - 1])):
+                        return [{"kind": "structural", "path": f"lines[{n - 1}]",
+                                 "msg": f"line {n} is already (or may already be) saved in the ERP: it cannot be changed, moved or deleted here. "
+                                        "Change it in the ERP itself, and edit only the lines after it."}]
                 ex["header"].update(values.get("header", {}))
                 ex["lines"] = values["lines"]
                 ex["low_conf"], ex["warnings"] = [], []      # a person has looked at every value
@@ -591,6 +644,9 @@ class Engine:
             if hard or (soft and not override):
                 return probs
             self.db.set_file(fid, "ready", reason=None, extracted_json=json.dumps(ex), problems_json=json.dumps(probs), edited=int(edited))
+            if fid in self._hold_ids():
+                self._hold_set(self._hold_ids() - {fid})             # a person has checked this order against the ERP
+            self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=0", (fid,))   # whole-order Save: the person looked in the ERP and chose to enter it again
             self._learn(fid)
             if f["format_id"]:
                 st = self._stats(f["format_id"])
@@ -665,16 +721,35 @@ class Engine:
             if seen is None or "lines" not in seen:
                 return set(), (f"line(s) {', '.join(map(str, pending))} may or may not have been saved before the interruption and the ERP could "
                                "not be asked: check the order in the ERP, then approve again")
+            # Every ERP row can account for ONE line only. Lines already known to be saved use up their rows first, then the uncertain
+            # lines are matched in order, so two identical-looking lines are not both "found" in a single ERP row.
+            rows = list(seen["lines"])
+
+            def take(n):
+                if not 1 <= n <= len(values["lines"]):
+                    return False
+                for i, e in enumerate(rows):
+                    if _same_line(values["lines"][n - 1], e):
+                        del rows[i]
+                        return True
+                return False
+            for n in sorted(k for k, v in st.items() if v == "saved" and k):
+                take(n)
             for n in pending:
-                if n > len(values["lines"]):
-                    continue
-                one = {"header": {}, "lines": [values["lines"][n - 1]]}
-                if any(not compare_values(one, {"lines": [e]}) for e in seen["lines"]):
+                if take(n):
                     self._line_hook(fid)("saved", n)                # it did go through
                     self.db.event("warn", f"line {n} was found in the ERP: not typed again", fid)
                 else:
                     self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=?", (fid, n))
         return {n for n, v in self._line_state(fid).items() if v == "saved" and n}, None
+
+    def _adapter_sig(self):
+        f = settings.resolve(settings.load()["entry"]["adapter_config"])
+        try:
+            st = f.stat()
+            return f"{f.name}:{st.st_size}:{int(st.st_mtime)}"
+        except OSError:
+            return "none"
 
     def _wait_for_erp(self):
         """Before every order: is the ERP reachable? Waits up to entry.network_wait_s; True = go ahead. Nothing is touched while it is down."""
@@ -713,10 +788,13 @@ class Engine:
         values = {"header": ex["header"], "lines": ex["lines"]}
         rehearsal = self.rehearsal()
         po_key = V.po_key(ex["header"])
+        if not rehearsal and fid in self._hold_ids():
+            self.db.set_file(fid, "needs_review", reason=RESTORE_NOTE)
+            return True
         if not rehearsal:
-            dup = self.db.one("SELECT file_id FROM entries WHERE po_key=? AND ok=1 AND mode='live' AND file_id IS NOT ?", (po_key, fid))
-            if po_key and dup:
-                self.db.set_file(fid, "needs_review", reason=f"this purchase order was already entered (file #{dup['file_id']})")
+            dup = V.already_in_erp(self.db, po_key, fid) if po_key else None
+            if dup:
+                self.db.set_file(fid, "needs_review", reason=f"this purchase order was already entered, or Save was pressed for it (file #{dup}): it may be in the ERP")
                 return True
         if not self._wait_for_erp():
             return True                                             # the file stays 'ready'; the batch is paused (or the person paused it)
@@ -727,10 +805,19 @@ class Engine:
                 self.db.set_file(fid, "needs_review", reason=problem)
                 self._drop_adapter()
                 return True
-        self.db.set_file(fid, "entering", reason=None)
+        # Claim the file in ONE statement that also checks the batch is still running: a Stop, Pause or Cancel pressed while the ERP was
+        # being looked at (above) is never undone. The stop flag is NOT cleared here; only Start / Resume / Continue clear it.
+        claimed = self.db.run("UPDATE files SET status='entering', reason=NULL, updated=? WHERE id=? AND status='ready' AND "
+                              "EXISTS (SELECT 1 FROM batches WHERE batches.id=files.batch_id AND batches.status='running')",
+                              (time.time(), fid)).rowcount
+        if not claimed or self.abort.is_set():
+            if claimed:
+                self.db.set_file(fid, "ready", reason=None)
+            self._drop_adapter()
+            self.stop_threads.wait(0.5)
+            return True
         self.current = row["name"]
-        self.abort.clear()
-        rec = dict(file_id=fid, po_key=po_key, mode="rehearsal" if rehearsal else "live", ts=time.time(), ok=0)
+        rec = dict(file_id=fid, po_key=po_key, mode="rehearsal" if rehearsal else "live", ts=time.time(), ok=0, committed=0)
         try:
             if self.adapter is None:
                 self.adapter = self.adapter_factory()
@@ -747,6 +834,7 @@ class Engine:
             self._drop_adapter()
             return True
         except Stopped as e:                                     # emergency stop between two lines: the order is partly in the ERP
+            rec["committed"] = 1
             self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
             self.db.set_file(fid, "needs_review", reason=self._saved_note(fid, len(values["lines"])) +
                              "Look at the order in the ERP, then approve this file to enter ONLY the remaining lines.")
@@ -755,6 +843,7 @@ class Engine:
             return True
         except ERPError as e:
             committed = getattr(e, "committed", False)
+            rec["committed"] = int(bool(committed) and not rehearsal)
             self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
             if committed:
                 self.db.set_file(fid, "needs_review", reason=f"ERP problem AFTER Save: " + self._saved_note(fid, len(values["lines"])) +
@@ -770,6 +859,7 @@ class Engine:
                 self._pause(f"{row['name']}: {e}")
             return True
         except Exception as e:                                  # unknown state of the ERP page: assume the worst
+            rec["committed"] = int(not rehearsal)
             self.db.insert("entries", message=f"{type(e).__name__}: {e}"[:500], **rec)
             self.db.set_file(fid, "failed" if rehearsal else "needs_review",
                              reason=f"unexpected error ({type(e).__name__}: {e}); " + ("" if rehearsal else self._saved_note(fid, len(values["lines"])) + "check the ERP before entering it again"))
@@ -779,7 +869,7 @@ class Engine:
             return True
         finally:
             self.current = None
-        rec.update(erp_ref=res.erp_ref, typed_json=json.dumps(values), readback_json=json.dumps(res.readback),
+        rec.update(committed=int(bool(res.committed) and not rehearsal), erp_ref=res.erp_ref, typed_json=json.dumps(values), readback_json=json.dumps(res.readback),
                    screenshot=res.screenshot, message=res.message)
         if res.rehearsal:
             self.db.insert("entries", **{**rec, "ok": 1})
@@ -789,6 +879,11 @@ class Engine:
             self.db.insert("entries", **{**rec, "ok": 1})
             self.db.set_file(fid, "entered", reason=f"ERP reference {res.erp_ref}" if res.erp_ref else None)
             self._learn(fid)
+            sig = self._adapter_sig()
+            if settings.load()["entry"].get("pause_after_first_live", True) and self.db.kv_get("live_verified") != sig:
+                self.db.kv_set("live_verified", sig)
+                self._pause(f"The first real order with this ERP setup ({row['name']}) is entered. Practice mode cannot test everything "
+                            "(for example lines 2 and later), so open it in the ERP and check it by eye, then press Resume.")
         else:
             self.db.insert("entries", **{**rec, "ok": 0, "message": "; ".join(res.mismatches)[:900]})
             self.db.set_file(fid, "needs_review", reason="READ-BACK MISMATCH: the ERP record differs from what was typed: " + "; ".join(res.mismatches)[:400])

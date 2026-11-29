@@ -19,7 +19,8 @@ def root(tmp_path):
         shutil.copy(CODE / "config" / f, paths.CONFIG / f)
     (paths.CONFIG / "mask_terms.txt").write_text("", encoding="utf-8")
     (paths.CONFIG / "settings.json").write_text(json.dumps(
-        {"entry": {"adapter": "mock", "rehearsal": False, "delay_s": 0, "headless": True}, "review_first_n": 1, "local_draft": False}), encoding="utf-8")
+        {"entry": {"adapter": "mock", "rehearsal": False, "delay_s": 0, "headless": True, "pause_after_first_live": False}, "review_first_n": 1, "local_draft": False,
+         "claude": {"binary": "claude-is-switched-off-in-tests"}}), encoding="utf-8")
     settings._cache.update(mtime=None, value=None, root=None)
     yield tmp_path
     paths.configure(CODE)

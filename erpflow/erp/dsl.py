@@ -39,6 +39,33 @@ class _Rehearsal(Exception):
     pass
 
 
+def adapter_problems(cfg):
+    """Mistakes in an adapter file that would make it unsafe. Used when the adapter loads and by the self-check."""
+    out = []
+
+    def walk(steps, where, found):
+        for i, st in enumerate(steps or []):
+            if st.get("do") not in STEP_TYPES:
+                out.append(f"{where} step {i + 1}: unknown step type {st.get('do')!r}")
+            if st.get("commit"):
+                if st.get("do") not in ("click", "press"):
+                    out.append(f"{where} step {i + 1}: 'commit' belongs on the Save click or key press, not on a {st.get('do')!r} step")
+                found.append(1)
+            walk(st.get("steps"), f"{where}/for_each", found)
+
+    found = []
+    for sec in ("open_new", "entry"):
+        walk(cfg.get(sec), sec, found)
+    walk((cfg.get("login") or {}).get("steps"), "login", [])
+    walk((cfg.get("readback") or {}).get("steps"), "readback", [])
+    if not found:
+        out.append('no step is marked "commit": true. Mark the Save click: without it practice mode would press the real Save '
+                   "and save a real order.")
+    if any(st.get("commit") for sec in ("login", "readback") for st in ((cfg.get(sec) or {}).get("steps") or [])):
+        out.append("a login or read-back step is marked commit")
+    return out
+
+
 def load_env():
     f = paths.ROOT / ".env"
     if f.exists():
@@ -95,6 +122,9 @@ class PlaywrightAdapter(Adapter):
         if not f.exists():
             raise StructuralError(f"ERP adapter config {f} not found")
         self.cfg = json.loads(f.read_text(encoding="utf-8"))
+        bad = adapter_problems(self.cfg)
+        if bad:
+            raise StructuralError(f"ERP adapter {f.name} is not safe to run: " + "; ".join(bad))
         self.pw = self.ctx = self.page = None
         self.timeout = self.entry_cfg["step_timeout_ms"]
 
@@ -195,7 +225,7 @@ class PlaywrightAdapter(Adapter):
 
     def _steps(self, steps, ctx, st, check_commit=True):
         for i, step in enumerate(steps):
-            if "if" in step and not render(step["if"], ctx, allow_missing=True).strip():
+            if "if" in step and not render(step["if"], ctx).strip():     # a mistyped field name is an error, never a silent skip
                 continue
             if st["abort"] is not None and st["abort"].is_set() and not st["committed"]:
                 raise Aborted()
@@ -370,6 +400,13 @@ class PlaywrightAdapter(Adapter):
         try:
             self._steps(self.cfg.get("open_new", []), ctx, st)
             self._steps(self.cfg["entry"], ctx, st)
+            if rehearsal:
+                # every step ran and none was the commit step: the Save may have been pressed. Never report this as a harmless rehearsal.
+                shot = self._shot(tag, "rehearsal-no-commit")
+                e = ERPError("practice run reached the end without stopping at a Save step: the order may really have been saved. "
+                             "Check the ERP and mark the Save click with commit:true in the adapter")
+                e.screenshot, e.committed = shot, True
+                raise e
             if st["hook"] and 0 in st["intents"]:
                 st["hook"]("saved", 0)                                   # a single-Save entry: the whole order
         except _Rehearsal:
@@ -399,8 +436,12 @@ class PlaywrightAdapter(Adapter):
             raise
         shot = self._shot(tag, "saved")
         mism = compare_values(values, readback) if readback else ["no read-back configured: record NOT verified"]
+        unchecked = [k for k, v in values["header"].items() if v not in (None, "") and k not in (readback.get("header") or {})] if readback else []
+        msg = "saved and verified" if not mism else "READ-BACK MISMATCH"
+        if not mism and unchecked:
+            msg += " (not read back, so not checked: " + ", ".join(unchecked[:12]) + ")"
         return EntryResult(ok=not mism, rehearsal=False, committed=True, erp_ref=ref, readback=readback, mismatches=mism,
-                           screenshot=shot, message="saved and verified" if not mism else "READ-BACK MISMATCH")
+                           screenshot=shot, message=msg)
 
     def _abandon(self):
         """Leave a half-filled form without saving it."""

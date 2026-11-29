@@ -5,6 +5,7 @@ Any difference means a wrong record may exist in the ERP, so the run stops and a
 """
 import datetime as dt
 import re
+from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field
 
 
@@ -69,20 +70,37 @@ class Adapter:
 _DATE_FORMATS = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y", "%d-%b-%Y", "%d %b %Y", "%d.%m.%Y", "%Y/%m/%d")
 
 
+def _num(s):
+    """Exact decimal for text such as '1,234.50' or '12.5', or None when it is not a plain number (codes with a leading zero stay text)."""
+    t = s.replace(" ", "")
+    if not re.fullmatch(r"[+-]?[\d,]*\.?\d+", t) or not any(c.isdigit() for c in t):
+        return None
+    t = t.replace(",", "")
+    if re.fullmatch(r"[+-]?0\d+", t):            # 007 is a code, not the number 7
+        return None
+    try:
+        return Decimal(t)
+    except InvalidOperation:
+        return None
+
+
+def _dec(d):
+    d = d.normalize()
+    return format(d if d != d.to_integral() else d.quantize(Decimal(1)), "f") if d else "0"
+
+
 def _canon(v):
-    """Canonical form for comparing a typed value with a read-back string."""
+    """Canonical form for comparing a typed value with a read-back string. Numbers are compared EXACTLY (125431.50 is not 125431.80)."""
     if v is None:
         return ""
     if isinstance(v, bool):
         return str(v)
     if isinstance(v, (int, float)):
-        return f"{float(v):.6g}"
+        return _dec(Decimal(str(v)))
     s = re.sub(r"\s+", " ", str(v)).strip()
-    if re.fullmatch(r"[\d,]*\.?\d+", s.replace(" ", "")) and any(c.isdigit() for c in s):
-        try:
-            return f"{float(s.replace(',', '')):.6g}"
-        except ValueError:
-            pass
+    n = _num(s)
+    if n is not None:
+        return _dec(n)
     for f in _DATE_FORMATS:
         try:
             return dt.datetime.strptime(s, f).date().isoformat()

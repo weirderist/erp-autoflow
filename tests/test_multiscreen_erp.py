@@ -32,7 +32,7 @@ def fast(monkeypatch):
 def test_multiscreen_like_flow(root):
     s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
     cfg = json.loads((paths.CONFIG / "settings.json").read_text())
-    cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "browser_channel": "", "step_timeout_ms": 6000})
+    cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "pause_after_first_live": False, "browser_channel": "", "step_timeout_ms": 6000})
     (paths.CONFIG / "settings.json").write_text(json.dumps(cfg)); settings._cache.update(mtime=None, value=None, root=None)
     shutil.copy(CODE / "config" / "examples" / "multiscreen_like.json", paths.CONFIG / "erp_adapter.json")
     truth = ms.build(paths.INBOX, [("a1.pdf", "acme", 1, 3, False), ("a2.pdf", "acme", 2, 3, False), ("a3.pdf", "acme", 3, 3, False)])

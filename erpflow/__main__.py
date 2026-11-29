@@ -4,6 +4,7 @@ Started from the desktop shortcut (pythonw, no black window) the program writes 
 when its window has been closed for a while AND nothing is running: a batch that is running keeps the program alive.
 """
 import argparse
+import os
 import shutil
 import socket
 import subprocess
@@ -63,6 +64,29 @@ def watch_idle(app, server, idle_exit_s=IDLE_EXIT_S, poll_s=5.0):
             return
 
 
+_LOCK = None
+
+
+def _single_instance():
+    """True when this is the only copy. The lock is held for as long as the process lives and is released by the OS when it dies,
+    so a second copy started while the first is still starting up never touches the database."""
+    global _LOCK
+    f = open(paths.DATA / "app.lock", "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return False
+    _LOCK = f
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-window", action="store_true", help="do not open the app window")
@@ -72,7 +96,7 @@ def main():
     paths.ensure_dirs()
     port = settings.load()["port"]
     url = f"http://127.0.0.1:{port}/"
-    if _port_busy(port):                                   # already running: just show it
+    if not _single_instance() or _port_busy(port):         # already running (or still starting up): just show it
         print("ERP Autoflow is already running; opening it.")
         if not a.no_window:
             _open_window(url)

@@ -30,3 +30,9 @@ install_shortcuts.bat
 - Drop PDFs into the **ERP Inbox** shortcut. Press Start on the batch.
 - To update: Settings > Updates > Check for updates > Update now. Only when no batch is running.
 - If anything looks wrong: do not fix it by hand. Press Pause, tell the developer.
+
+
+## Rules the program enforces on the ERP adapter
+- The step that clicks **Save** must carry `"commit": true`. Without it the adapter is refused (practice mode would press the real Save). `tools/steps_from_codegen.py` marks buttons whose name looks like Save and warns; check it, or use `--commit N`.
+- After the setup changes, the first real order is entered ALONE and the batch pauses: open it in the ERP and check it by eye (practice mode cannot test lines 2 and later), then press Resume.
+- A field name that is mistyped in an `"if"` is an error, not a silent skip.
