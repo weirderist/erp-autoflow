@@ -64,3 +64,28 @@ def test_prices_that_differ_by_size_go_to_review():
     with pytest.raises(mapping.MappingError):
         mapping.apply({**H, "total_amount": 262.0}, L, CFG)           # 262 / 100 = 2.62, not the 2.5 read
     mapping.apply({**H, "total_amount": 250.0}, L, CFG)
+
+
+def test_group_name_in_another_brands_letterhead_is_not_taken_as_that_brand():
+    cfg = {**CFG, "brands": {"witt": {"match": ["witt"], "code": "WIW", "buyer": "WITT BUYER"},
+                             "siehan": {"match": ["siehan"], "code": "SIE", "buyer": "SIEHAN BUYER"}}}
+    h, _ = mapping.apply({"po_number": "1", "brand_name": "Sieh an!", "brand_text": "Sieh an! - a brand of the Witt group"}, L, cfg)
+    assert h["brand"] == "siehan"
+    h, _ = mapping.apply({"po_number": "1", "brand_name": "Josef Witt GmbH Schillerstr. 4", "brand_text": "Josef Witt GmbH Schillerstr. 4"}, L, cfg)
+    assert h["brand"] == "witt"
+
+
+def test_flags_that_come_back_from_the_review_screen_as_text():
+    cfg = {**CFG, "currency": {"EUR": "EURO"}}
+    base = {**H, "ship_date": "2027-03-20", "season": "155/FS 27", "currency": "EUR"}
+    _, l = mapping.apply({**base, "call_order": "false"}, L, cfg)
+    assert l[0]["style_option"] == "123456"
+    _, l = mapping.apply({**base, "call_order": "true"}, L, cfg)
+    assert l[0]["style_option"] == "123456(155)"
+    h, _ = mapping.apply({**base, "pack": "false"}, L, cfg)
+    assert h["unit_label"] == "PCS"
+
+
+def test_prices_by_size_are_never_entered_with_one_rate():
+    with pytest.raises(mapping.MappingError):
+        mapping.apply(H, [{**L[0], "unit_price": 2.55, "price_by_size": "S: 2.5, M: 2.6"}], CFG)

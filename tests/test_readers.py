@@ -147,3 +147,17 @@ def test_engine_reads_sheet_without_claude_and_replaces_old_reading(root, monkey
     assert eng.reread_builtin() == 1
     eng.analyze_file(fid)
     assert json.loads(eng.db.one("SELECT extracted_json FROM files WHERE id=?", (fid,))["extracted_json"])["header"]["po_number"] == "123456789"
+
+
+def test_brand_name_is_the_part_before_a_brand_of():
+    head = _head()
+    head[1] = head[1].replace("LETTERHEAD brand a brand of the group * Street 12 * D - 12345 Town i. d. Opf.", "Sieh an! - a brand of the Witt group * Street 12 * Town")
+    ex = readers.read_po_sheet(_doc(head + _block(), _foot()))
+    assert ex["header"]["brand_name"] == "Sieh an!"
+    ex = readers.read_po_sheet(_doc(_head() + _block(), _foot()))
+    assert ex["header"]["brand_name"].startswith("LETTERHEAD brand")
+
+
+def test_article_number_per_colour_block():
+    ex = readers.read_po_sheet(_doc(_head() + _block(), _foot()))
+    assert ex["lines"][0]["article_no"] == "123456"

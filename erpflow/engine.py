@@ -637,6 +637,8 @@ class Engine:
         n = 0
         for f in self.db.all("SELECT * FROM files WHERE status IN ('needs_format','needs_review','ready')"):
             try:
+                if self.db.one("SELECT id FROM events WHERE file_id=? AND msg LIKE 'approved by a person%' LIMIT 1", (f["id"],)):
+                    continue                                       # a person has checked (and maybe corrected) this one: never replace it behind their back
                 if f["format_id"] == readers.PO_SHEET_ID:          # already read by the built-in reader: again only if that reader has been improved
                     if (json.loads(f["extracted_json"] or "{}").get("reader") or 0) >= readers.READER_VERSION:
                         continue

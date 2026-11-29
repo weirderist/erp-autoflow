@@ -38,13 +38,27 @@ def page_info(path):
     return text, hashes
 
 
+def _flag(v):
+    """A yes/no value that may come back from the review screen as text ('false', '0', 'no' are NO)."""
+    return bool(v) and str(v).strip().lower() not in ("false", "0", "no", "none", "null", "off")
+
+
+def _squeeze(s):
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
 def detect_brand(cfg, header, top_text="", hashes=()):
     """The one brand whose logo hash or match words appear on the PDF; none or several = unknown (review). The logo is the stronger sign."""
     by_logo = [n for n, b in cfg.get("brands", {}).items() if set(b.get("logo", [])) & set(hashes)]
     if len(by_logo) == 1:
         return by_logo[0]
-    hay = " ".join([str(header.get(k) or "") for k in ("brand_text", "buyer", "sender")] + [top_text]).lower()
-    hits = [name for name, b in cfg.get("brands", {}).items() if any(m.lower() in hay for m in b.get("match", []))]
+    # A reader that knows the brand's own name (the part before "a brand of the <group>") gives it as brand_name: only that is searched, so a
+    # group name in the letterhead of another brand cannot be mistaken for the brand. Spaces and punctuation are ignored ("Sieh an!" = "siehan").
+    if header.get("brand_name"):
+        hay = _squeeze(header["brand_name"])
+    else:
+        hay = _squeeze(" ".join([str(header.get(k) or "") for k in ("brand_text", "buyer", "sender")] + [top_text]))
+    hits = [name for name, b in cfg.get("brands", {}).items() if any(_squeeze(m) in hay for m in b.get("match", []) if _squeeze(m))]
     if len(hits) != 1:
         raise MappingError("cannot tell which buyer this order is from (" + ("matches " + ", ".join(hits) if hits else "no known brand text found")
                            + "): choose the buyer on the review screen")
@@ -91,7 +105,7 @@ def apply(header, lines, cfg=None, top_text="", hashes=()):
     if hint and any(re.search(hint, str(x.get("colour") or "")) for x in L) and not h.get("pack"):
         raise MappingError("the colour text looks like a multi-pack (two colours joined by a hyphen): check the Order Unit by hand")
     pack = h.get("pack") or next((x.get("pack") for x in L if x.get("pack")), None)
-    if pack and str(pack) not in ("0", "1", "False"):
+    if _flag(pack) and str(pack) != "1":
         fmt = cfg.get("units", {}).get("pack_format")
         if not fmt:
             raise MappingError("this is a pack order and the Order Unit for packs is not set up: choose it on the review screen")
@@ -121,13 +135,15 @@ def apply(header, lines, cfg=None, top_text="", hashes=()):
                 raise MappingError(f"the PDF has no {k} text to copy")
         x.setdefault("rate", x.get("unit_price"))
         so = str(cfg.get("style_option", "{style_code}")).format_map(_Safe({**h, **x}))
-        if h.get("call_order") and h["season_no"]:
+        if _flag(h.get("call_order")) and h["season_no"]:
             so += f"({h['season_no']})"
         x.setdefault("style_option", so)
         x["description"] = x.get("description") or h.get("description") or ""
         x["certification"] = x.get("certification") or h.get("certification") or ""
         if x["rate"] in (None, ""):
             raise MappingError(f"no unit price for style {x['style_code']}")
+        if str(x.get("price_by_size") or "").strip():       # the reader saw different prices per size: one rate for every size would be wrong
+            raise MappingError("the prices differ by size (" + str(x["price_by_size"])[:80] + "): per-size rates are not entered automatically yet, enter this one by hand")
         amt = h.get("total_amount")
         try:
             if amt not in (None, "") and x.get("qty") and abs(float(amt) / float(x["qty"]) - float(x["rate"])) > 0.005:

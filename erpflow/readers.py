@@ -141,6 +141,8 @@ def read_po_sheet(doc):
         letter = re.split(r"\b(?:block\s+|call\s+)?order\s+(?:NO|EO|Nr)\b", p1[1], maxsplit=1, flags=re.I)[0]
         h["brand_text"] = _squash(letter)
         h["buyer"] = h["brand_text"]
+        # the brand's own name: what stands before "a brand of the <group>" (other brands name their group in the letterhead too)
+        h["brand_name"] = _squash(re.split(r"\s*-?\s*a brand of\b", h["brand_text"], maxsplit=1, flags=re.I)[0])
     if not h.get("buyer"):
         out["missing"].append("header.buyer")
 
