@@ -219,3 +219,34 @@ def test_the_home_page_shows_the_right_erp_buttons(root):
     finally:
         srv.should_exit = True
         t.join(timeout=10)
+
+
+def test_restart_reloads_only_when_the_new_program_answers(root):
+    pw = pytest.importorskip("playwright.sync_api")
+    import uvicorn
+    from test_e2e_gui import free_port
+    port = free_port()
+    eng = make_engine(root)
+    srv = uvicorn.Server(uvicorn.Config(create_app(eng, start_threads=False), host="127.0.0.1", port=port, log_level="error"))
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    assert wait_for(lambda: srv.started)
+    try:
+        with pw.sync_playwright() as p:
+            b = p.chromium.launch()
+            page = b.new_page()
+            page.route("**/api/restart", lambda r: r.fulfill(content_type="application/json", body="{}"))
+            page.on("dialog", lambda d: d.accept())
+            page.goto(f"http://127.0.0.1:{port}/")
+            page.wait_for_selector("text=Restart program")
+            page.evaluate("window.oldPage = true")
+            page.locator("#tab-home").get_by_role("button", name="Restart program").click()
+            page.wait_for_timeout(4500)                      # the old program still answers: no reload yet
+            assert page.evaluate("window.oldPage === true") and "comes back by itself" in page.inner_text("body")
+            eng.boot += 1                                    # the new program answers
+            page.wait_for_selector("#tab-home", timeout=10000)
+            assert page.evaluate("window.oldPage === undefined")
+            b.close()
+    finally:
+        srv.should_exit = True
+        t.join(timeout=10)

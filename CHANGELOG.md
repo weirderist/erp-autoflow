@@ -1,3 +1,6 @@
+## 0.5.1
+- The Restart button waits for the program to come back before it reloads the page (it showed an error page when the restart was slow).
+
 ## 0.5.0
 - Update is one button; the program restarts by itself (restart.bat) and refuses to stop in the middle of an order. The ERP window is closed properly.
 - ERP safety: a line the ERP shows only as sizes is no longer typed a second time; closing the ERP window or not being signed in keeps the order Ready and pauses.

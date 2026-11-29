@@ -55,7 +55,7 @@ function renderTop() {
   if (!S) { p.textContent = "Not connected"; p.className = "pill"; return; }
   p.textContent = STATE[S.run_state] || S.run_state; p.className = "pill " + (S.run_state === "running" ? "running" : (S.run_state === "paused" || S.run_state === "stopped") ? "idle" : "");
   const m = $("#modepill"); m.textContent = S.rehearsal ? "Practice run: nothing is saved in the ERP" : "LIVE: records are saved in the ERP"; m.className = "pill-s " + (S.rehearsal ? "" : "livemode");
-  $("#sub").textContent = S.version ? "version " + S.version : "";
+  $("#sub").textContent = S.version ? "version " + S.version + "  ·  UPDATE WORKS!" : "";
   const n = S.needs.approve + S.needs.stuck + S.needs.review + S.needs.failed;
   $("#needn").textContent = n ? "(" + n + ")" : "";
   const b = $("#banner");
@@ -77,7 +77,14 @@ async function act(fn) { if (busy) return; busy = true; try { await fn(); } catc
 const goodbye = text => document.body.replaceChildren(h("p", { style: "padding:40px;font-size:18px" }, text));
 async function restartProgram() {
   if (!confirm("Restart the program now?\n\nDo this only when no batch is running. A black window opens: leave it open while you work.")) return;
-  try { await api("restart", "POST"); goodbye("Restarting… this page reloads by itself in a few seconds."); setTimeout(() => location.reload(), 15000); } catch (e) { fail(e); }
+  const old = S && S.boot;
+  try { await api("restart", "POST"); } catch (e) { return fail(e); }
+  goodbye("Restarting… this page comes back by itself.");
+  for (let i = 0; i < 90; i++) {                    // reload only when the NEW program answers: reloading too early shows an error page
+    await new Promise(r => setTimeout(r, 2000));
+    try { if ((await api("status")).boot !== old) return location.reload(); } catch (_) {}
+  }
+  goodbye("The program did not come back. Double-click the ERP Autoflow shortcut (or start.bat). Nothing is lost.");
 }
 async function quitProgram() {
   if (!confirm("Quit the program?\n\nThe ERP window closes and the program stops. Orders already entered stay in the ERP. Start it again from the desktop shortcut.")) return;
