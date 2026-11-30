@@ -6,10 +6,17 @@ they drop PDFs in `inbox/`, press Start/Pause/Resume in the local GUI, and watch
 ## Hard rules
 - **Never run `git commit` or `git push`.** Give the user the commands; they run git themselves. Pulling and status are fine.
 - **Fail closed.** Anything uncertain goes to the Needs-you list, never into the ERP. Never loosen a validation to make a file pass.
-- **Rehearsal is the default mode.** LIVE saving needs the person's explicit confirmation in the GUI. Never switch it from code or tests on a real ERP.
+- **LIVE is the default mode** (owner's decision, 2026-11-30). A connected PC switches to LIVE once at the first start of that version, and the first real
+  order is entered alone for a person to check. Practice mode must never press Save. Switching to LIVE in the GUI asks one confirmation. Tests never touch a
+  real ERP: fake pages and the mock ERP only. Never retry after a step marked `commit` has run.
 - **Do not ask the ERP vendor or the IT team** for anything (user's rule). Learn the form by recording it (`playwright codegen`).
-- **Claude (`claude -p`) only writes recipes**, from MASKED text of one sample file per new format. It never reads values, never sees digits or `site/mask_terms.txt` terms, and no prose reply is ever used. The API key must stay stripped from the child env (tests check this).
-- Real buyer PDFs and `data/` never leave the PC and are never committed. `site/` (adapter, field list, formats, notes) is never committed either: formats name buyers.
+- **What Claude (`claude -p`) may do:** write recipes and fix doubtful values from MASKED text (digits and `site/mask_terms.txt` terms hidden); and check
+  the FIRST real order of every format before each Save (`erpflow/firstcheck.py`), where it sees that one order's real digits (terms still hidden). It has no
+  tools and never drives the browser; no prose reply is ever used. Passwords and hidden boxes are never read. The API key must stay stripped from the child env
+  (tests check this).
+- **ERP messages:** a danger word (`dsl.DANGER_WORDS`) or a Settings stop word stops the order; harmless phrases win; anything else gets OK.
+- **Automatic sign-in** (`erpflow/erp/autologin.py`) keeps its loop limits: 2 tries, 6 an hour, stop on a refused password or repeated sign-outs.
+- Real buyer PDF files and `data/` are never committed and never leave the PC, with one exception: the first-entry check below sends the TEXT and values of that one order to Claude. `site/` (adapter, field list, formats, notes) is never committed either: formats name buyers.
 - Do not run Claude on real documents just to test; each call spends the user's Pro allowance. Use the stub/fake in tests.
 
 ## Layout

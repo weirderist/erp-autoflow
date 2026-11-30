@@ -398,8 +398,8 @@ def test_an_unknown_browser_popup_stops_the_order(root):
     with pw.sync_playwright() as p:
         b = p.chromium.launch()
         a.page = b.new_page()
-        a.page.set_content("<button onclick=\"alert('Duplicate order')\">Go</button>")
-        with pytest.raises(StructuralError, match="Duplicate order") as e:
+        a.page.set_content("<button onclick=\"alert('Error: duplicate order')\">Go</button>")
+        with pytest.raises(StructuralError, match="Error: duplicate order") as e:
             a._steps([{"do": "click", "selector": "button"}], {}, {"rehearsal": True, "committed": False, "abort": None, "vars": {}}, check_commit=False)
         assert e.value.ask_person
         b.close()
@@ -431,13 +431,13 @@ BOX = ("<button id=go onclick='window.went=1'>Go</button><div id=ov style='posit
        "<span id=AlertlabelFL>{}</span><button id=btnOkR onclick='ov.remove()'>OK</button></div>")
 
 
-@pytest.mark.parametrize("text, harmless, goes_on", [("Budget is not approved", [], False), ("Budget is not approved", ["budget is not"], True),
-                                                     ("Data Loaded SuccessFully", [], True)])
-def test_a_message_box_nobody_expected_stops_the_order_unless_known_harmless(root, text, harmless, goes_on):
+@pytest.mark.parametrize("text, stop_words, goes_on", [("Budget is not approved", [], True), ("Error 45: could not save", [], False),
+                                                       ("Budget is not approved", ["budget is not"], False), ("Data Loaded SuccessFully", [], True)])
+def test_a_message_box_stops_only_for_error_or_a_company_stop_word(root, text, stop_words, goes_on):
     pw = pytest.importorskip("playwright.sync_api")
     from erpflow.erp.dsl import PlaywrightAdapter
     a = PlaywrightAdapter()
-    a.cfg["harmless_popups"] = harmless
+    a.cfg["stop_popups"] = stop_words
     with pw.sync_playwright() as p:
         b = p.chromium.launch()
         a.page = b.new_page()

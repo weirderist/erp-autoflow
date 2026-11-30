@@ -26,14 +26,23 @@ Templates: {name}  {name|%d/%m/%Y}  {unit_price|.2f}  {env.ERP_USER}  {port}. A 
 """
 import datetime as dt
 import json
+import logging
 import os
 import re
 import socket
 import time
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
 from .. import paths, settings
+from . import autologin
 from .base import BrowserClosed, Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
+
+log = logging.getLogger("erpflow")
+
+# An ERP message containing one of these is never answered OK ("delet" also matches deleted / deleting). "warning" is deliberately
+# not here: many warnings are harmless.
+DANGER_WORDS = ("error", "delet", "remov", "overwrit", "discard", "fail", "not saved")
 
 STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage", "select2", "popup", "fill_grid", "expect_value", "expect_not_text", "expect_colours"}
 _TPL = re.compile(r"\{([A-Za-z_][\w.]*)(?:\|([^}]*))?\}")
@@ -142,8 +151,29 @@ def _closed(e):
     return "targetclosed" in t or "has been closed" in t or "browser closed" in t or "target closed" in t or "connection closed" in t
 
 
+# What the ERP form shows right now, for the first-entry check. Password and hidden boxes are never read.
+FORM_JS = r"""() => {
+  const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length), out = [];
+  const cell = c => c ? c.innerText.trim().replace(/\s+/g, ' ').slice(0, 40) : '';
+  document.querySelectorAll('input, select, textarea').forEach(e => {
+    const t = (e.type || '').toLowerCase();
+    if (['password', 'hidden', 'button', 'submit', 'file'].includes(t)) return;
+    if (!vis(e) && !(e.tagName === 'SELECT' && e.id && document.getElementById('select2-' + e.id + '-container'))) return;
+    const v = e.tagName === 'SELECT' ? [...e.selectedOptions].map(o => o.text.trim()).join(', ')
+            : (t === 'checkbox' || t === 'radio') ? (e.checked ? 'ticked' : 'not ticked') : e.value;
+    const label = (e.labels && e.labels[0] && e.labels[0].innerText.trim()) || e.id || e.name || e.placeholder || t;
+    const td = e.closest('td'), table = e.closest('table');
+    const grid = td && table ? ' [row ' + cell(td.parentElement.cells[0]) + ' ' + cell(td.parentElement.cells[1]) + ', column ' + cell(table.rows[0].cells[td.cellIndex]) + ']' : '';
+    out.push(label.slice(0, 60) + grid + ' = ' + String(v).slice(0, 120));
+  });
+  return out.join('\n') + '\n--- text on the page ---\n' + document.body.innerText.replace(/\n\s*\n/g, '\n').slice(0, 2500);
+}"""
+
+
 class PlaywrightAdapter(Adapter):
     name = "playwright"
+    supports_check = True          # the first order of a format can be checked before each Save
+    before_save = None
 
     def __init__(self):
         cfg = settings.load()
@@ -172,10 +202,16 @@ class PlaywrightAdapter(Adapter):
             if channel in tried:
                 continue
             tried.append(channel)
-            try:
-                kw = {"channel": channel} if channel else {}
-                self.ctx = self.pw.chromium.launch_persistent_context(
-                    str(paths.BROWSER_PROFILE), headless=self.entry_cfg["headless"], viewport={"width": 1366, "height": 900}, **kw)
+            kw = {"channel": channel} if channel else {}
+            opts = dict(headless=self.entry_cfg["headless"], viewport={"width": 1366, "height": 900}, **kw)
+            try:                                              # with the browser's own sandbox (no "--no-sandbox" banner)
+                self.ctx = self.pw.chromium.launch_persistent_context(str(paths.BROWSER_PROFILE), chromium_sandbox=True, **opts)
+                break
+            except Exception as e:
+                last = e
+                log.warning("browser %s did not start with its sandbox (%s): starting it once without the sandbox", channel or "built-in", e)
+            try:                                              # the one fallback
+                self.ctx = self.pw.chromium.launch_persistent_context(str(paths.BROWSER_PROFILE), **opts)
                 break
             except Exception as e:      # this browser is not installed: try the next
                 last = e
@@ -183,7 +219,7 @@ class PlaywrightAdapter(Adapter):
             raise StructuralError(f"no browser could be started (tried {tried}): {last}")
         self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
         self.page.set_default_timeout(self.timeout)
-        self._login()
+        self._login(fresh=True)
 
     def alive(self):
         try:
@@ -218,9 +254,9 @@ class PlaywrightAdapter(Adapter):
     def _base(self):
         return {"port": self.port, "base_url": render(self.cfg.get("base_url", ""), {"port": self.port})}
 
-    def _login(self):
+    def _login(self, fresh=False):
         try:
-            self._sign_in()
+            self._sign_in(fresh)
         except Exception as e:
             if _closed(e) or (self.page is not None and not self.alive()):    # a person closed the window: say exactly that
                 raise BrowserClosed("the ERP window was closed")
@@ -233,7 +269,7 @@ class PlaywrightAdapter(Adapter):
         else:
             self._login()                       # signed out after the ERP's idle time? sign in again first
 
-    def _sign_in(self):
+    def _sign_in(self, fresh=False):
         lg = self.cfg.get("login")
         if not lg:
             return
@@ -248,7 +284,30 @@ class PlaywrightAdapter(Adapter):
             self.page.goto(home)
             if self._signed_in(ok_sel, 5000):
                 return
-        self.page.goto(render(lg["url"], ctx))
+        if not fresh:                           # an open window that is signed out: stop if that keeps happening
+            autologin.count_loss()
+        login_url = render(lg["url"], ctx)
+        self.page.goto(login_url)
+        why = None
+        if lg.get("auto", True) and not lg.get("steps") and autologin.available():
+            try:
+                self.page.locator(ok_sel).first.wait_for(state="visible", timeout=2000)
+                autologin.signed_in_now()
+                return
+            except Exception:
+                pass
+            self._watch_dialogs()
+            self._login_dialogs = []
+            try:
+                ok, why = autologin.sign_in(self.page, lg, login_url, lambda ms: self._signed_in(ok_sel, ms), self._take_login_dialogs)
+            finally:
+                self._login_dialogs = None
+            if ok:
+                self._remember_home(lg, ctx)
+                autologin.signed_in_now()
+                return
+            if not lg.get("manual"):
+                raise StructuralError(why)
         if lg.get("manual"):
             # nobody's password is stored: a person signs in in the open browser window; the robot waits (up to wait_s) and carries on
             try:
@@ -257,17 +316,19 @@ class PlaywrightAdapter(Adapter):
             except Exception:
                 pass
             if getattr(self, "on_need_login", None):
-                self.on_need_login(True)
+                self.on_need_login(True, why)
             try:
                 self.page.locator(ok_sel).first.wait_for(state="visible", timeout=int(lg.get("wait_s", 300)) * 1000)
             except Exception as e:
                 if _closed(e):
                     raise BrowserClosed("the ERP window was closed")
-                raise StructuralError(f"the ERP is not signed in: log in in the open browser window, then press Resume ({lg.get('wait_s', 300)} s passed)")
+                raise StructuralError((why + ". " if why else "") + "the ERP is not signed in: log in in the open browser window, then press Resume "
+                                      f"({lg.get('wait_s', 300)} s passed)")
             finally:
                 if getattr(self, "on_need_login", None):
                     self.on_need_login(False)
             self._remember_home(lg, ctx)
+            autologin.signed_in_now()
             return
         try:
             self.page.locator(ok_sel).first.wait_for(state="visible", timeout=4000)
@@ -277,9 +338,21 @@ class PlaywrightAdapter(Adapter):
         self._steps(lg.get("steps", []), dict(ctx), {"rehearsal": True, "committed": False, "abort": None, "vars": {}}, check_commit=False)
         try:
             self.page.locator(ok_sel).first.wait_for(state="visible", timeout=self.timeout)
-        except Exception as e:
-            raise StructuralError(f"login did not succeed (could not see {ok_sel}): {e}")
+        except Exception:
+            raise StructuralError(f"login did not succeed (could not see {ok_sel})") from None
         self._remember_home(lg, ctx)
+        autologin.signed_in_now()
+
+    def _form_text(self):
+        try:
+            return self.page.evaluate(FORM_JS)
+        except Exception:
+            return ""
+
+    def _take_login_dialogs(self):
+        """Browser pop-ups seen while signing in (collected instead of judged by the order rules)."""
+        said, self._login_dialogs = list(self._login_dialogs or []), []
+        return said
 
     def _signed_in(self, ok_sel, ms):
         try:
@@ -364,23 +437,32 @@ class PlaywrightAdapter(Adapter):
         return e
 
     def _watch_dialogs(self):
-        """Browser pop-ups (alert / confirm): without this the browser closes them unseen and typing carries on."""
-        if getattr(self, "_watched", None) is self.page:
+        """Browser pop-ups (alert / confirm / prompt) on this window and on every window the ERP opens. A text with a danger word stops
+        the order and waits for a person; any other pop-up is answered OK and the order goes on. Without this watch they close unseen."""
+        ctx = self.page.context
+        if getattr(self, "_watched", None) is ctx:
             return
-        self._watched, self._expect, self._dialog = self.page, None, None
+        self._watched, self._expect, self._dialog = ctx, None, None
 
         def seen(d):
             if d.type == "beforeunload":                 # "leave this page?" while a half-filled form is abandoned
                 d.accept()
-            elif d.type == "alert" and not self._expect and self._harmless(d.message):
+            elif getattr(self, "_login_dialogs", None) is not None:
+                self._login_dialogs.append(d.message or "(empty)")
                 d.accept()
-            elif self._expect:
+            elif getattr(self, "_practice", False) and d.type != "alert" and re.search(r"save|submit|post|updat|confirm", d.message or "", re.I):
+                d.dismiss()                              # practice mode never agrees to a question that could save
+            elif self._stops(d.message or ""):          # a danger word wins, also over a "dialog" step: never OK
+                self._dialog, self._expect = d.message or "(empty)", None
+                d.dismiss()                              # stop: nothing is answered, a person reads it
+            elif self._expect:                           # a "dialog" step said what to answer
                 action, self._expect = self._expect, None
                 d.accept() if action == "accept" else d.dismiss()
             else:
-                self._dialog = d.message or "(empty)"
-                d.dismiss()                              # the cautious answer: Cancel
-        self.page.on("dialog", seen)
+                d.accept()                               # anything else: OK, the order goes on
+        for pg in ctx.pages:
+            pg.on("dialog", seen)
+        ctx.on("page", lambda pg: pg.on("dialog", seen))
 
     def _check_dialog(self):
         text, self._dialog = getattr(self, "_dialog", None), None
@@ -400,23 +482,34 @@ class PlaywrightAdapter(Adapter):
                 continue
         return None
 
-    def _harmless(self, text):
-        """Only "data loaded" and what this company listed ("harmless_popups": ["part of the text", ...] in the adapter file)."""
-        known = ["data loaded successfully"] + [t for t in self.cfg.get("harmless_popups", []) if t.strip()]
-        return any(t.casefold() in " ".join(text.split()).casefold() for t in known)
+    def _stops(self, text):
+        """The rule for every ERP message: a text with a danger word (DANGER_WORDS, or one the company added on the Settings page) stops
+        the order and waits for a person. Anything else, warnings included, is closed with OK and the order goes on."""
+        said = " ".join(text.split()).casefold()
+        cfg = settings.load()
+        harmless = self.cfg.get("harmless_popups", []) + cfg.get("harmless_popups", [])
+        if any(len(h.strip()) >= 5 and h.strip().casefold() in said for h in harmless):     # shorter phrases would switch every stop off
+            return False
+        words = list(DANGER_WORDS) + [w for w in self.cfg.get("stop_popups", []) + cfg.get("stop_popups", []) if w.strip()]
+        return any(w.casefold() in said for w in words)
 
-    def _clear_harmless(self):
+    def _close_ok_boxes(self):
+        """Before every ordinary step: a message box on the screen is closed with OK, or, when it has a danger word, stops the order at
+        once (a box that appeared during a wait must never be typed under)."""
         box = self._message_box()
-        if box and self._harmless(box[0]):
-            self.page.locator(box[1]).first.click()
-            self.page.wait_for_timeout(400)
+        if not box:
+            return
+        if self._stops(box[0]):
+            raise self._unknown_message(box[0])
+        self.page.locator(box[1]).first.click()
+        self.page.wait_for_timeout(400)
 
     def _steps(self, steps, ctx, st, check_commit=True):
         self._watch_dialogs()
         for i, step in enumerate(steps):
             self._check_dialog()
             if step.get("do") != "popup":                    # a "popup" step reads its own expected message
-                self._clear_harmless()
+                self._close_ok_boxes()
             if "if" in step and not render(step["if"], ctx).strip():     # a mistyped field name is an error, never a silent skip
                 continue
             if st["abort"] is not None and st["abort"].is_set() and not st["committed"]:
@@ -427,6 +520,8 @@ class PlaywrightAdapter(Adapter):
             if step.get("commit") and check_commit:
                 if st["rehearsal"]:
                     raise _Rehearsal()
+                if self.before_save:                             # first order of a format: it must be approved before this click
+                    self.before_save({"stage": st.get("stage"), "line": st.get("line_no"), "form": self._form_text()})
                 if st.get("hook"):
                     n0 = st.get("line_no") or 0
                     st["hook"]("intent", n0, st.get("stage"))           # written to the database BEFORE the Save click: a power cut right now is detectable
@@ -564,14 +659,16 @@ class PlaywrightAdapter(Adapter):
                     raise BrowserClosed("the ERP window was closed")
                 self._check_dialog()
                 box = self._message_box()                    # a message box nobody expected blocks the step: say so, never retry into it
-                if (box and self._harmless(box[0]) and not step.get("commit") and not step.get("_again")
-                        and do in ("click", "fill", "type", "select", "check", "wait", "select2")):    # it popped up DURING the step
+                if (box and not self._stops(box[0]) and not step.get("commit") and not step.get("_again")
+                        and do in ("click", "fill", "type", "select", "check", "wait", "select2")):    # it popped up DURING the step: a click that timed out never reached the page
                     self.page.locator(box[1]).first.click()
                     self._steps([{**step, "_again": True}], ctx, st, check_commit)                    # once; never a Save
                     continue
                 if box:
                     raise self._unknown_message(box[0])
-                raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {str(e)[:200]}")
+                secret = autologin._value("ERP_PASSWORD")
+                said = str(e).replace(secret, "***") if secret else str(e)
+                raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {said[:200]}") from None
 
         self._check_dialog()
 
@@ -618,7 +715,8 @@ class PlaywrightAdapter(Adapter):
             raise StructuralError(f"dropdown {sel}: shows {shown!r} after choosing {want!r}")
 
     def _popup(self, step, ctx):
-        """The ERP's message box. Only known harmless texts are closed; any other text stops the order with the text shown."""
+        """The ERP's message box. A text with a danger word stops the order with the text shown; any other text is closed with OK and
+        the order goes on. "allow" is no longer a stop: it only documents what the step expects."""
         label = step.get("label_selector", "#AlertlabelFL")
         ok = step.get("ok_selector", "#btnOkR")
         try:
@@ -628,11 +726,12 @@ class PlaywrightAdapter(Adapter):
                 return
             raise StructuralError("the ERP showed no message after the step, but one was expected")
         text = " ".join(self.page.locator(label).first.inner_text().split())
-        allow = [render(a, ctx).casefold() for a in step.get("allow", [])]
-        deny = [d.casefold() for d in step.get("deny", ["not ", "fail", "error", "already", "duplicate", "exist", "invalid", "cannot", "can't", "unable"])]
-        if any(d in text.casefold() for d in deny) or not any(a in text.casefold() for a in allow):
+        if self._stops(text):                             # a danger word: a person decides
             raise self._unknown_message(text)
-        self.page.locator(ok).first.click()
+        expected = [render(a, ctx).casefold() for a in step.get("allow", [])]
+        if expected and not any(a in text.casefold() for a in expected):
+            self.odd_answers = getattr(self, "odd_answers", []) + [text[:200]]      # kept in the result, so a person can see it
+        self.page.locator(ok).first.click()               # anything else: OK, and the order goes on
         self.page.locator(label).first.wait_for(state="hidden", timeout=4000)
 
     @staticmethod
@@ -768,10 +867,19 @@ class PlaywrightAdapter(Adapter):
                 if sz:
                     rec["sizes"] = {}
                     els = row.locator(sz["selector"])
-                    # shortcut: one row per size. An ERP that lists a size once per colour shows only the last row here, so a multi-colour
-                    # order fails the read-back (safe: the batch pauses); match by colour once that page of the real ERP has been recorded.
+                    # shortcut: an order with several colours lists a size once per colour; the rows are added up and the TOTAL per size is
+                    # compared (each colour's boxes were checked while typing). Compare per colour once that page of the real ERP is recorded.
+                    several = any(len(L.get("colours") or []) > 1 for L in ctx.get("lines", []))
                     for j in range(els.count()):
-                        rec["sizes"][els.nth(j).locator(sz["name"]).first.inner_text().strip()] = self._read(els.nth(j).locator(sz["qty"]).first, sz.get("qty_attr", "text")).strip()
+                        size = els.nth(j).locator(sz["name"]).first.inner_text().strip()
+                        qty = self._read(els.nth(j).locator(sz["qty"]).first, sz.get("qty_attr", "text")).strip()
+                        if several and size in rec["sizes"]:
+                            try:
+                                total = Decimal(rec["sizes"][size] or "0") + Decimal(qty or "0")
+                                qty = str(int(total) if total == int(total) else total)
+                            except InvalidOperation:
+                                qty = rec["sizes"][size] + " + " + qty            # not numbers: left visibly wrong
+                        rec["sizes"][size] = qty
                 out["lines"].append(rec)
         return out
 
@@ -837,6 +945,7 @@ class PlaywrightAdapter(Adapter):
             return None
 
     def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
+        self._practice, self.odd_answers = bool(rehearsal), []
         self._ensure_open()
         known = dict(known or {})
         ctx = dict(self._base())
@@ -893,6 +1002,8 @@ class PlaywrightAdapter(Adapter):
         mism = compare_values(values, readback) if readback else ["no read-back configured: record NOT verified"]
         unchecked = [k for k, v in values["header"].items() if v not in (None, "") and k not in (readback.get("header") or {})] if readback else []
         msg = "saved and verified" if not mism else "READ-BACK MISMATCH"
+        if self.odd_answers:
+            msg += ". The ERP answered something unexpected, check it: " + " | ".join(self.odd_answers)[:400]
         if not mism and unchecked:
             msg += " (not read back, so not checked: " + ", ".join(unchecked[:12]) + ")"
         return EntryResult(ok=not mism, rehearsal=False, committed=True, erp_ref=ref, readback=readback, mismatches=mism,

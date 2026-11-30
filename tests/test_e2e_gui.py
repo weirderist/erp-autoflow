@@ -29,6 +29,8 @@ def test_gui_and_playwright_adapter(root):
     time.sleep(2.2)
     d = fixture_draft("acme")
     eng = Engine(claude_runner=lambda db, s, p, kind="new", proposal_id=None: d)
+    eng.db.kv_set("mode_default_live_v1", True)          # a PC that has already made the one-time switch to LIVE
+    eng.check_ready, eng.checker = (lambda: None), (lambda *a: {"ok": True, "problems": []})      # Claude's first-order check
     srv = uvicorn.Server(uvicorn.Config(create_app(eng), host="127.0.0.1", port=port, log_level="error"))
     t = threading.Thread(target=srv.run, daemon=True); t.start()
     while not srv.started:

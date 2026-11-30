@@ -46,16 +46,20 @@ def test_select2_with_no_exact_option_goes_to_a_person(ad):
         run(ad, [{"do": "select2", "selector": "#ddlBuyer", "value": "ACME"}])
 
 
-def test_popup_closes_known_text_and_stops_on_anything_else(ad):
+def test_popup_is_closed_with_ok_unless_it_says_error(ad):
     ad.page.evaluate("window.MSG='Data Loaded SuccessFully'")
     ad.page.click("#ping")
     run(ad, [{"do": "popup", "allow": ["Data Loaded SuccessFully"]}])
     assert not ad.page.is_visible("#AlertModal")
-    ad.page.evaluate("window.MSG='Duplicate order number'")
+    ad.page.evaluate("window.MSG='Duplicate order number'")                       # no "error": OK, the order goes on
     ad.page.click("#ping")
-    with pytest.raises(StructuralError, match="Duplicate order number"):
+    run(ad, [{"do": "popup", "allow": ["Data Loaded SuccessFully"]}])
+    assert not ad.page.is_visible("#AlertModal")
+    ad.page.evaluate("window.MSG='Error 45: could not save'")                     # "error": a person decides, the box is left open
+    ad.page.click("#ping")
+    with pytest.raises(StructuralError, match="Error 45"):
         run(ad, [{"do": "popup", "allow": ["Data Loaded SuccessFully"]}])
-    assert ad.page.is_visible("#AlertModal")                                      # an unknown message is left open for the person
+    assert ad.page.is_visible("#AlertModal")
 
 
 def test_optional_popup_absent_is_fine(ad):
@@ -87,10 +91,11 @@ def test_expect_value(ad):
         run(ad, [{"do": "expect_value", "selector": "input.calcqty >> nth=0", "equals": "95", "numeric": True}])
 
 
-def test_saved_popup_is_accepted_but_not_saved_is_not(ad):
-    for text, ok in (("Data Saved SuccessFully", True), ("Order not saved, duplicate", False), ("Already saved earlier", False)):
+def test_popups_without_error_are_closed_and_only_error_stops(ad):
+    for text, goes_on in (("Data Saved SuccessFully", True), ("Warning: already saved earlier", True), ("Order not saved, duplicate", False),
+                          ("Error: order not saved", False)):
         ad.page.evaluate("t => msg(t)", text)
-        if ok:
+        if goes_on:
             run(ad, [{"do": "popup", "allow": ["saved"]}])
             assert not ad.page.is_visible("#AlertModal")
         else:

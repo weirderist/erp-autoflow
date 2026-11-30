@@ -82,8 +82,9 @@ def _pages_for(doc, where):
     return doc.pages
 
 
-def match_score(doc, recipe):
-    """0..1: share of the recipe's fixed labels that the document shows."""
+def match_score(doc, recipe, moved=False):
+    """0..1: share of the recipe's fixed labels that the document shows. moved=True also accepts a label that is in its column but higher
+    or lower (labels under the order table move with the number of lines); only used where the reading is then proved by the figures."""
     if doc.source_type != recipe.source_type:
         return 0.0
     fuzzy = doc.source_type != "text"
@@ -92,7 +93,7 @@ def match_score(doc, recipe):
         best = 0.0
         for pg in _pages_for(doc, lab.page):
             for x, y in find_sequence(pg, lab.t, fuzzy):
-                near = abs(x - lab.x) <= POS_TOL_X and abs(y - lab.y) <= POS_TOL_Y
+                near = abs(x - lab.x) <= POS_TOL_X and (moved or abs(y - lab.y) <= POS_TOL_Y)
                 best = max(best, 1.0 if near else 0.5)
         credit += best
         if lab.identity and best == 0.0:

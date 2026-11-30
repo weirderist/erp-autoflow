@@ -12,7 +12,7 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import claude_cli, envfile, mock_erp, paths, recipe, rules, settings, updater
+from . import claude_cli, envfile, firstcheck, mock_erp, paths, recipe, rules, settings, updater
 from .engine import Engine
 
 FILE_LIST = "id,batch_id,name,status,reason,format_id,cluster_id,source_type,match_score,pages,buyer,edited,first_seen,updated"
@@ -44,6 +44,7 @@ def create_app(engine=None, start_threads=True):
     @asynccontextmanager
     async def lifespan(app):
         if start_threads:
+            eng.switch_to_live_once()
             eng.start_threads()
         yield
         eng.shutdown()
@@ -165,8 +166,14 @@ def create_app(engine=None, start_threads=True):
         rehearsal = bool(body.get("rehearsal"))
         if not rehearsal and not body.get("confirm"):
             raise HTTPException(400, "going LIVE needs confirmation")
+        if not rehearsal:
+            why = eng.live_problem()
+            if why:
+                raise HTTPException(400, f"Cannot switch to LIVE: {why}.")
         eng.set_rehearsal(rehearsal)
-        n = eng.requeue_rehearsed() if (not rehearsal and body.get("requeue")) else 0
+        n = eng.requeue_rehearsed() if not rehearsal else 0          # practised orders are queued to be entered for real
+        if n:
+            db.event("info", f"{n} practised file(s) queued to be entered for real")
         return {"rehearsal": eng.rehearsal(), "requeued": n}
 
     @app.post("/api/rescan")
@@ -264,7 +271,8 @@ def create_app(engine=None, start_threads=True):
             "max_calls_per_hour": c["claude"]["max_calls_per_hour"],
             "local_draft": c["local_draft"], "learn_rules": c["learn_rules"],
             "headless": c["entry"]["headless"], "browser_channel": c["entry"]["browser_channel"],
-            "adapter": c["entry"]["adapter"], "erp": envfile.summary(),
+            "adapter": c["entry"]["adapter"], "erp": envfile.summary(), "stop_popups": c.get("stop_popups", []),
+            "harmless_popups": c.get("harmless_popups", []),
         }
 
     @app.post("/api/erp/open")
@@ -328,6 +336,14 @@ def create_app(engine=None, start_threads=True):
             ch["review_first_n"] = int(num("review_first_n", 0, 50))
         if "max_calls_per_hour" in body:
             cl["max_calls_per_hour"] = int(num("max_calls_per_hour", 1, 100))
+        for key, shortest in (("stop_popups", 1), ("harmless_popups", 5)):     # one phrase per line, as typed on the Settings page
+            if key in body:
+                items = body[key]
+                items = items.splitlines() if isinstance(items, str) else (items or [])
+                items = [str(x).strip() for x in items if str(x).strip()]
+                if len(items) > 50 or any(not shortest <= len(x) <= 120 for x in items):
+                    raise HTTPException(400, f"up to 50 lines, each {shortest} to 120 characters")
+                ch[key] = items
         for k in ("local_draft", "learn_rules"):
             if k in body:
                 ch[k] = bool(body[k])
@@ -459,7 +475,11 @@ def create_app(engine=None, start_threads=True):
             n = db.one("SELECT COUNT(*) n FROM files WHERE format_id=?", (r.format_id,))["n"]
             out.append(dict(format_id=r.format_id, buyer=r.buyer, source_type=r.source_type, version=r.version, approved_at=r.approved_at,
                             retired=r.retired, files=n, review_remaining=st.get("review_remaining"), failed=st.get("failed"),
-                            known_sizes=r.known_sizes, rules=rules.describe(db, r.format_id)))
+                            known_sizes=r.known_sizes, rules=rules.describe(db, r.format_id), check=firstcheck.record(db, r.format_id)))
+        for row in db.all("SELECT k FROM kv WHERE k LIKE 'first_entry:builtin-po-sheet|%'"):      # the built-in sheet, one per brand
+            k = row["k"].split(":", 1)[1]
+            out.append(dict(format_id=k, buyer=k.split("|", 1)[1] or "Order sheet", source_type="text", version="built in", approved_at="",
+                            retired=False, builtin=True, files="", known_sizes=[], rules=[], check=firstcheck.record(db, k)))
         return out
 
     @app.post("/api/formats/{fid}/retire")

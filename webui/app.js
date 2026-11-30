@@ -55,11 +55,11 @@ function renderTop() {
   if (!S) { p.textContent = "Not connected"; p.className = "pill"; return; }
   p.textContent = STATE[S.run_state] || S.run_state; p.className = "pill " + (S.run_state === "running" ? "running" : (S.run_state === "paused" || S.run_state === "stopped") ? "idle" : "");
   const m = $("#modepill"); m.textContent = S.rehearsal ? "Practice run: nothing is saved in the ERP" : "LIVE: records are saved in the ERP"; m.className = "pill-s " + (S.rehearsal ? "" : "livemode");
-  $("#sub").textContent = S.version ? "version " + S.version + "  ·  UPDATE WORKS - 2" : "";
+  $("#sub").textContent = S.version ? "version " + S.version : "";
   const n = S.needs.approve + S.needs.stuck + S.needs.review + S.needs.failed;
   $("#needn").textContent = n ? "(" + n + ")" : "";
   const b = $("#banner");
-  if (S.erp_login_wait) { b.hidden = false; b.replaceChildren(h("b", {}, "Sign in to the ERP: "), "type your login in the ERP window that opened. The program waits and carries on by itself."); }
+  if (S.erp_login_wait) { b.hidden = false; b.replaceChildren(h("b", {}, "Sign in to the ERP: "), S.erp_login_message || "type your login in the ERP window that opened. The program waits and carries on by itself."); }
   else if (S.last_error) { b.hidden = false; b.replaceChildren(h("b", {}, "Needs your attention: "), human(S.last_error), h("div", { class: "note" }, "Fix the problem (check the ERP), then press Resume or Open ERP.")); }
   else b.hidden = true;
 }
@@ -115,8 +115,8 @@ function home() {
   const queued = s.batches.filter(b => b.status === "queued");
   const rest = s.batches.filter(b => !["running", "paused", "stopped", "queued"].includes(b.status)).slice(0, 6);
   const mode = s.rehearsal
-    ? h("button", { onclick: () => goLive() }, "Switch to LIVE (save in ERP)…")
-    : h("button", { onclick: () => act(() => api("mode", "POST", { rehearsal: true })) }, "Back to practice run");
+    ? h("button", { class: "primary", onclick: () => goLive() }, "Switch to LIVE (saves in the ERP)")
+    : h("button", { onclick: () => act(() => api("mode", "POST", { rehearsal: true })) }, "Switch to practice run (does not save)");
   const cards = [];
   const nd0 = s.needs, needN = nd0.approve + nd0.stuck + nd0.review + nd0.failed;
   cards.push(h("div", { class: "tiles" },
@@ -154,8 +154,10 @@ function home() {
       h("div", { class: "btnrow bigbtns" }, h("button", { class: "primary", disabled: !first, onclick: () => first && batchAct(first.id, "start") }, "Start"),
         h("button", { disabled: true }, "Pause"), h("button", { disabled: true }, "Resume"), h("button", { class: "danger", disabled: true }, "Emergency stop"))));
   }
-  cards.push(h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Mode"),
-    h("div", { class: "btnrow" }, mode, h("button", { class: s.erp_closed_pause ? "primary" : "", title: "Opens the ERP window (signed in) and carries on if the batch stopped because the window was closed", onclick: () => act(() => api("erp/open", "POST")) }, s.erp_window ? "Show ERP window" : "Open ERP"), h("button", { onclick: () => act(() => api("open-folder/inbox", "POST")) }, "Open inbox folder"), h("button", { onclick: () => act(() => api("rescan", "POST")) }, "Look for new files"))),
+  cards.push(h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Mode")),
+    h("div", { class: "titlerow", id: "modenow" }, h("span", { class: "big" }, s.rehearsal ? "PRACTICE: nothing is saved" : "LIVE: orders are saved in the ERP")),
+    s.adapter === "mock" ? h("p", { class: "note" }, "No real ERP is connected on this PC: this is the built-in practice ERP.") : null,
+    h("div", { class: "btnrow" }, mode, h("button", { class: s.erp_closed_pause ? "primary" : "", title: "Opens the ERP window (signed in) and carries on if the batch stopped because the window was closed", onclick: () => act(() => api("erp/open", "POST")) }, s.erp_window ? "Show ERP window" : "Open ERP"), h("button", { onclick: () => act(() => api("open-folder/inbox", "POST")) }, "Open inbox folder"), h("button", { onclick: () => act(() => api("rescan", "POST")) }, "Look for new files")),
     h("p", { class: "note" }, "Drop PDFs into the inbox folder: " + s.inbox + ". They move into the queue straight away, one batch per drop.")));
 
   cards.push(programCard());
@@ -182,11 +184,10 @@ function home() {
   root.replaceChildren(...cards);
 }
 function goLive() {
-  const pending = (S.counts.rehearsed || 0);
-  if (!confirm("Switch to LIVE?\n\nFrom now on every file is SAVED in the ERP.\nOnly do this after the practice run looked right.")) return;
+  if (!confirm("Switch to LIVE?\n\nOrders are SAVED in the ERP from now on. Practised orders are queued to be entered for real.")) return;
   act(async () => {
-    const requeue = pending && confirm(pending + " practised file(s) were not saved yet. Enter them for real now?\n\nOK = yes, enter them.  Cancel = leave them alone.");
-    await api("mode", "POST", { rehearsal: false, confirm: true, requeue: !!requeue });
+    const r = await api("mode", "POST", { rehearsal: false, confirm: true });
+    if (r.requeued) alert(r.requeued + " practised file(s) are queued to be entered for real. Press Start when you are ready.");
   });
 }
 function formatBar(s) {
@@ -416,9 +417,11 @@ async function settings(force) {
   const delay = inp("number", v.delay_s, { min: 0, max: 60, step: 0.5 }), cap = inp("number", v.max_calls_per_hour, { min: 1, max: 100 });
   const browser = sel(v.browser_channel, [["", "Built-in Chromium"], ["chrome", "Google Chrome"], ["msedge", "Microsoft Edge"]]);
   const hl = h("input", { type: "checkbox", checked: v.headless, onchange: dirty });
+  const harmless = h("textarea", { rows: "4", oninput: dirty }, (v.stop_popups || []).join("\n"));
+  const okTexts = h("textarea", { rows: "4", oninput: dirty }, (v.harmless_popups || []).join("\n"));
   const row = (label, el, hint) => [h("label", {}, label), el, hint ? h("div", { class: "hint" }, hint) : null];
   const save = () => act(async () => {
-    const body = { inbox_dir: inbox.value, delay_s: delay.value, max_calls_per_hour: cap.value, browser_channel: browser.value, headless: hl.checked,
+    const body = { inbox_dir: inbox.value, delay_s: delay.value, max_calls_per_hour: cap.value, browser_channel: browser.value, headless: hl.checked, stop_popups: harmless.value.split("\n"), harmless_popups: okTexts.value.split("\n"),
       erp: { url: url.value, user: user.value, password: pass.value } };
     await api("settings", "POST", body); open = null;
   });
@@ -465,18 +468,21 @@ async function settings(force) {
       h("div", { class: "formgrid" },
         row("Pause between orders (seconds)", delay, "Slower is gentler on the ERP. 1 to 2 seconds is a good start."),
         row("Browser for the ERP", browser), row("Hide the browser window", hl, "Leave off until the first live order has been watched."),
-        row("Most Claude calls per hour", cap, "A safety limit."))),
+        row("Most Claude calls per hour", cap, "A safety limit."),
+        row("Harmless pop-up texts (one phrase per line)", okTexts, "A message containing one of these is closed with OK even if it has a danger word. At least 5 characters each."),
+        row("Extra words that stop the order (one per line)", harmless, "ERP messages saying error, delete, remove, overwrite, discard, fail or not saved already stop the order and show you the exact text. Add other words here. Every other message, warnings too, is closed with OK."))),
     h("div", { class: "btnrow" }, h("button", { class: "primary", onclick: save }, "Save settings"), h("button", { onclick: () => { open = null; settings(true); } }, "Discard changes")), upd, programCard());
 }
 async function formats() {
   const root = $("#tab-formats"), fm = await api("formats");
   const url = f => "formats/" + encodeURIComponent(f.format_id);
-  const grid = (list, buttons) => h("div", { class: "tw tall" }, h("table", {}, h("thead", {}, h("tr", {}, ["Buyer", "Type", "Version", "Approved", "Files", "Sizes", "Learned rules", ""].map(c => h("th", { class: "l" }, c)))),
+  const grid = (list, buttons) => h("div", { class: "tw tall" }, h("table", {}, h("thead", {}, h("tr", {}, ["Buyer", "Type", "Version", "Approved", "Files", "First order checked", "Sizes", "Learned rules", ""].map(c => h("th", { class: "l" }, c)))),
     h("tbody", {}, list.map(f => h("tr", {}, h("td", { class: "l" }, f.buyer), h("td", { class: "l" }, PDFKIND[f.source_type] || f.source_type), h("td", { class: "l" }, f.version),
-      h("td", { class: "l" }, (f.approved_at || "").replace("T", " ")), h("td", { class: "l" }, f.files), h("td", { class: "l" }, (f.known_sizes || []).join(" ")),
+      h("td", { class: "l" }, (f.approved_at || "").replace("T", " ")), h("td", { class: "l" }, f.files),
+      h("td", { class: "l", style: "white-space:normal" }, !(f.check && f.check.state) ? "Not yet: Claude checks the first real order" : f.check.state === "passed" ? "Yes, " + f.check.at : "Problem found " + f.check.at + ": " + (f.check.notes || []).slice(-1)[0]), h("td", { class: "l" }, (f.known_sizes || []).join(" ")),
       h("td", { class: "l", style: "white-space:normal" }, (f.rules || []).length ? [f.rules.map(r => nice(r.field) + " like " + r.shape + " (" + r.files + " files)").join("; "), " ",
         h("button", { class: "sm", onclick: () => { if (confirm("Forget the learned rules of this format?")) act(() => api(url(f) + "/rules/reset", "POST", {})); } }, "Forget rules")] : h("span", { class: "mut" }, "none yet")),
-      h("td", { class: "l" }, h("div", { class: "btnrow" }, buttons(f))))))));
+      h("td", { class: "l" }, f.builtin ? "" : h("div", { class: "btnrow" }, buttons(f))))))));
   const used = fm.filter(f => !f.retired), gone = fm.filter(f => f.retired);
   root.replaceChildren(
     h("div", { class: "card" }, h("div", { class: "card-t" }, "Buyer formats in use (" + used.length + ")"),

@@ -31,6 +31,11 @@ class BrowserClosed(ERPError):
     """The ERP browser window was closed (by a person) while an order was being typed."""
 
 
+class CheckStop(StructuralError):
+    """Claude's check of the first order of a format said: do not press Save (report = its answer, None = it could not be asked)."""
+    report = None
+
+
 class Aborted(ERPError):
     """Emergency stop pressed before Save: nothing was saved."""
 

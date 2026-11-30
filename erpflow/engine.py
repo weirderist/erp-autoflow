@@ -32,9 +32,9 @@ import time
 import traceback
 from pathlib import Path
 
-from . import autofix, labels, updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, settings, validate as V
+from . import autofix, envfile, firstcheck, labels, updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, settings, validate as V
 from .db import DB
-from .erp import Aborted, BrowserClosed, ERPError, OrderNotFound, Stopped, make_adapter
+from .erp import Aborted, BrowserClosed, CheckStop, ERPError, OrderNotFound, Stopped, make_adapter
 from .erp.base import compare_values
 
 log = logging.getLogger("erpflow")
@@ -117,11 +117,16 @@ class Engine:
         self.last_seen = time.time()          # last time a window asked for the status (see __main__: the program quits when nobody looks and nothing runs)
         paths.ensure_dirs()
         self.db = db or DB()
+        self.clean_screenshots()
         self.adapter_factory = adapter_factory or make_adapter
         self.fixer = lambda db, system, prompt, schema: claude_cli.ask_json(db, system, prompt, schema, kind="fix", fast=True)
         self.boot = time.time()              # lets the window see that the program was restarted (after an update)
         self.updating = False                # an update is being installed: nothing may start entering
         self.login_wait = False              # the ERP window is waiting for a person to sign in
+        self.login_message = None            # why it needs a person (automatic sign-in did not work)
+        self.checker = lambda db, system, prompt, schema: claude_cli.ask_json(db, system, prompt, schema, kind="check", fast=True)
+        self.check_ready = self._claude_not_ready
+        self._picked = None                  # the file enter_next is working on
         self._fix_wait = 0                   # Claude's usage limit: when to try the doubtful values again
         self._mine_wanted = False            # a person approved something: look for new rules (in the prep loop, never inside the click)
         self.open_requested = False          # the Open ERP button (the entry thread does the opening: a browser belongs to the thread that made it)
@@ -282,7 +287,51 @@ class Engine:
 
     def set_rehearsal(self, on):
         self.db.kv_set("rehearsal", bool(on))
-        self.db.event("warn" if not on else "info", "mode -> " + ("REHEARSAL" if on else "LIVE (records will be saved)"))
+        self.db.event("warn" if not on else "info", "mode -> " + ("PRACTICE (nothing is saved)" if on else "LIVE (orders are saved in the ERP)"))
+
+    def live_problem(self):
+        """Why LIVE cannot be used on this PC, in plain words; None = it can."""
+        entry = settings.load()["entry"]
+        if entry["adapter"] != "playwright":
+            return None
+        try:
+            from .erp.dsl import PlaywrightAdapter
+            a = PlaywrightAdapter()
+        except Exception as e:
+            return f"the ERP connection is not set up correctly on this PC ({e})"
+        if "{env.ERP_URL}" in a.cfg.get("base_url", "") and not (envfile.summary()["url"] or os.environ.get("ERP_URL")):
+            return "the ERP address is missing: enter it on the Settings page"
+        return None
+
+    def switch_to_live_once(self):
+        """The first start of the version that saves by default: LIVE once, and the first real order is entered alone and checked."""
+        if self.db.kv_get("mode_default_live_v1") or settings.load()["entry"]["adapter"] != "playwright":
+            return False
+        why = self.live_problem()
+        if why:
+            self.db.kv_set("rehearsal", True)
+            self.db.event("warn", f"This PC stays in PRACTICE (nothing is saved): {why}. It switches to LIVE at a start after that is fixed.")
+            return False
+        self.db.kv_set("rehearsal", False)
+        self.db.kv_set("live_verified", None)
+        self.db.kv_set("check_first_live", True)
+        self.db.kv_set("mode_default_live_v1", True)
+        self.db.run("UPDATE batches SET status='paused', pause_reason='the program now SAVES orders in the ERP (LIVE): check, then press Resume' "
+                    "WHERE status IN ('running','paused')")
+        self.db.event("warn", "NEW: the program is now in LIVE mode, orders are SAVED in the ERP. The first real order is entered alone and the "
+                              "batch pauses so you can check it. Orders practised earlier are not entered unless you switch to practice and back to LIVE.")
+        return True
+
+    def clean_screenshots(self, days=30):
+        n = 0
+        for f in paths.SHOTS.glob("*.png"):
+            try:
+                if time.time() - f.stat().st_mtime > days * 86400:
+                    f.unlink()
+                    n += 1
+            except OSError:
+                pass
+        return n
 
     def _recover(self):
         for f in self.db.all("SELECT id FROM files WHERE status='entering'"):
@@ -460,6 +509,14 @@ class Engine:
         return pdfread.load_doc(f["path"], f["sha256"])
 
     def analyze_file(self, fid):
+        try:
+            self._analyze_file(fid)
+        except Exception:                      # without this the same file would be read again every second, for ever
+            self.db.set_file(fid, "error", reason="The program could not process this PDF. Press Read again; if it happens again, enter it in "
+                             "the ERP yourself and press Skip this file.")
+            self.db.event("error", traceback.format_exc()[-700:], fid)
+
+    def _analyze_file(self, fid):
         f = self.db.one("SELECT * FROM files WHERE id=?", (fid,))
         if not f or f["status"] != "new":
             return
@@ -482,10 +539,38 @@ class Engine:
             return
         best, score = fingerprint.best_match(doc, recipe.load_formats())
         self.db.set_file(fid, source_type=doc.source_type, pages=len(doc.pages), match_score=round(score, 3))
-        if best and score >= cfg["match_auto"]:
+        sure = bool(best) and score >= cfg["match_auto"]
+        if sure and V.worst(V.validate(X.extract(doc, best, cfg["ocr"]["conf_min"]))) != "structural":
+            self._extract_and_route(fid, doc, best, score)
+            return
+        proven = self._proven(doc, cfg)                # a saved format that demonstrably reads this file: no need to ask Claude
+        if proven:
+            fmt, s = proven
+            self.db.set_file(fid, match_score=round(s, 3))
+            self._extract_and_route(fid, doc, fmt, s)
+        elif sure:
             self._extract_and_route(fid, doc, best, score)
         else:
             self._to_cluster(fid, doc, best, score)
+
+    def _proven(self, doc, cfg):
+        """(format, score) of the saved format that reads this file completely and correctly: its identity words are there, every check
+        passes and a total printed on the PDF confirms the figures. Two formats that read it differently prove nothing."""
+        found = []
+        for r in recipe.load_formats():
+            score = fingerprint.match_score(doc, r, moved=True)
+            if score < cfg["match_one_agent"]:
+                continue
+            ex = X.extract(doc, r, cfg["ocr"]["conf_min"])
+            totals = ex.get("totals") or {}
+            if ex.get("lines") and (totals.get("total_qty") is not None or totals.get("total_amount") is not None) and not V.validate(ex):
+                same = json.dumps([ex["header"], [{k: v for k, v in L.items() if not k.startswith("_")} for L in ex["lines"]]],
+                                  sort_keys=True, default=str)
+                found.append((score, r.version, r.format_id, r, same))
+        if not found or len({f[4] for f in found}) > 1:
+            return None
+        best = max(found, key=lambda f: f[:3])
+        return best[3], best[0]
 
     def _stats(self, format_id):
         r = self.db.one("SELECT * FROM format_stats WHERE format_id=?", (format_id,))
@@ -524,7 +609,7 @@ class Engine:
         st = self._stats(fmt.format_id)
         base = dict(format_id=fmt.format_id, buyer=fmt.buyer, match_score=round(score, 3), cluster_id=None,
                     extracted_json=json.dumps(ex), problems_json=json.dumps(probs))
-        if self._wants_fix(fid, probs, merr):
+        if self._wants_fix(fid, probs, merr, fmt.format_id):
             self.db.kv_set(f"autofix:{fid}", "pending")
             self.db.set_file(fid, "new", reason=CHECKING, **base)       # the prep loop asks Claude (outside the lock) and reads the file again
             return
@@ -572,10 +657,29 @@ class Engine:
             return None
         return None
 
-    def _wants_fix(self, fid, probs, merr):
+    @staticmethod
+    def _claude_could_fix(probs, merr):
+        """Is there anything wrong that Claude is allowed to change? (An Order Unit or a "type it in the ERP" case is for a person.)"""
+        for p in probs:
+            if p["kind"] not in ("data", "structural"):
+                continue
+            path = str(p.get("path") or "")
+            m = re.match(r"(header|lines)(?:\[\d+\])?\.(\w+)", path)
+            if not m or (m.group(1) == "header" and m.group(2) in autofix.HEADER_OK) \
+                    or (m.group(1) == "lines" and m.group(2) in autofix.LINE_OK | {"sizes"}):
+                return True
+        return bool(merr) and "Skip this file" not in merr and "Order Unit" not in merr
+
+    @staticmethod
+    def _fix_sig(probs, merr):
+        parts = {p["kind"] + ":" + re.sub(r"\[\d+\]", "", str(p.get("path") or "")) for p in probs}
+        return "|".join(sorted(parts | ({"mapping:" + re.sub(r"\d+", "9", merr)[:80]} if merr else set())))
+
+    def _wants_fix(self, fid, probs, merr, format_id=None):
         cfg = settings.load()
         return bool(cfg.get("autofix", True) and self.db.kv_get(f"autofix:{fid}") is None
-                    and (merr or any(p["kind"] in ("data", "structural") for p in probs)))
+                    and self._claude_could_fix(probs, merr)
+                    and (self.db.kv_get(f"autofix_useless:{format_id}") or {}).get(self._fix_sig(probs, merr), 0) < 2)
 
     def _ask_reason(self, fid, probs, merr):
         bits = [labels.humanize(p["msg"]) for p in probs] + ([labels.humanize(merr)] if merr else [])
@@ -627,6 +731,11 @@ class Engine:
             if not cur or cur["status"] != "new" or cur["reason"] != CHECKING:
                 return True                                   # cancelled or changed while Claude was answering: leave it alone
             self.db.kv_set(f"autofix:{fid}", state)
+            if state == "done":                              # Claude answered: remember whether it helped with this kind of problem
+                useless = self.db.kv_get(f"autofix_useless:{row['format_id']}") or {}
+                sig = self._fix_sig(probs, merr)
+                useless[sig] = 0 if patch else useless.get(sig, 0) + 1
+                self.db.kv_set(f"autofix_useless:{row['format_id']}", useless)
             self.db.kv_set(f"autofix_patch:{fid}", patch)
             self.db.set_file(fid, "new", reason=None)
             self.analyze_file(fid)
@@ -688,7 +797,12 @@ class Engine:
         p = self.db.one("SELECT * FROM proposals WHERE status='waiting' AND (retry_after IS NULL OR retry_after<=?) ORDER BY id LIMIT 1", (now,))
         if not p:
             return False
-        self._run_proposal(p["id"])
+        try:
+            self._run_proposal(p["id"])
+        except Exception as e:                 # without this it would be tried again every second, or stay "working" for ever
+            self.db.update("proposals", p["id"], status="needs_paste", error=f"the program could not prepare this request ({type(e).__name__})",
+                           updated=time.time())
+            self.db.event("error", traceback.format_exc()[-700:], p["sample_file_id"])
         return True
 
     def _run_proposal(self, pid):
@@ -815,11 +929,19 @@ class Engine:
             self.db.insert("format_stats", format_id=r.format_id, review_remaining=settings.load()["review_first_n"])
             self.db.update("proposals", pid, status="approved", updated=time.time())
             self.db.event("info", f"format approved: {r.format_id} ({r.buyer})")
+            old = recipe.get_format(p["base_format"]) if p["kind"] == "repair" and p["base_format"] else None
+            if old and old.format_id != r.format_id:
+                old.retired = True
+                recipe.save_format(old)
+                self.db.event("info", f"format {old.format_id} is replaced by {r.format_id}")
             if p["kind"] == "study":                          # the sample was entered by hand (and perhaps entered already): leave it alone, read the waiting ones
                 self.db.kv_set(f"cluster_mode:{p['cluster_id']}", None)
                 self.db.update("clusters", p["cluster_id"], blocked=0)
                 self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format'", (p["cluster_id"],))
                 return r.format_id
+            if sample["status"] not in ("needs_format", "needs_review", "new") or self._line_state(sample["id"]):
+                self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format'", (p["cluster_id"],))
+                return r.format_id                        # skipped, entered or partly saved meanwhile: never queued again
             # the sample file was just checked by a person: it skips the first-files review; the others are re-read
             self.db.run("UPDATE files SET status='new', reason=NULL WHERE cluster_id=? AND status='needs_format' AND id<>?", (p["cluster_id"], sample["id"]))
             self.db.set_file(sample["id"], "new", reason=None)
@@ -963,7 +1085,7 @@ class Engine:
 
     def reanalyze_waiting(self):
         """Saved formats changed (git pull, approval): read waiting files again."""
-        for p in self.db.all("SELECT id FROM proposals WHERE status IN ('waiting','needs_paste') AND kind<>'study'"):
+        for p in self.db.all("SELECT id FROM proposals WHERE status='waiting' AND kind<>'study'"):
             self.db.update("proposals", p["id"], status="cancelled")
         n = self.db.run("UPDATE files SET status='new', reason=NULL WHERE status='needs_format'").rowcount
         return n
@@ -975,7 +1097,8 @@ class Engine:
                 self.db.event("info", "saved formats changed: waiting files are being read again")
         self._fmt_sig = sig
         self.db.run("UPDATE proposals SET status='cancelled' WHERE status IN ('waiting','needs_paste','awaiting_approval') AND "
-                    "kind<>'study' AND NOT EXISTS (SELECT 1 FROM files WHERE files.cluster_id=proposals.cluster_id AND files.status='needs_format')")
+                    "kind<>'study' AND NOT EXISTS (SELECT 1 FROM files WHERE (files.cluster_id=proposals.cluster_id AND files.status IN ('needs_format','new')) "
+                    "OR (proposals.kind='repair' AND files.id=proposals.sample_file_id AND files.status='needs_review'))")
 
     # ------------------------------------------------------------------ review
     def review_file(self, fid, action, values=None, override=False):
@@ -1093,6 +1216,7 @@ class Engine:
             (paths.FORMATS / f"{r.format_id}.json").unlink()
             self.db.run("DELETE FROM format_stats WHERE format_id=?", (format_id,))
             self.db.run("DELETE FROM field_sigs WHERE format_id=?", (format_id,))
+            self.db.run("DELETE FROM kv WHERE k=?", (f"first_entry:{format_id}",))
             self.db.event("warn", f"format {format_id} ({r.buyer}) was deleted for good by a person")
 
     def _read_again_without(self, format_id):
@@ -1129,7 +1253,11 @@ class Engine:
         """The ERP adapter, started (window open and signed in). A half-started one is thrown away."""
         if self.adapter is None:
             a = self.adapter_factory()
-            a.on_need_login = lambda on: setattr(self, "login_wait", on)
+            def need_login(on, why=None):
+                self.login_wait, self.login_message = on, why if on else None
+                if on and why:
+                    self.db.event("warn", why)
+            a.on_need_login = need_login
             try:
                 a.start()
             except Exception:
@@ -1354,12 +1482,89 @@ class Engine:
         return False
 
     def enter_next(self):
+        self._picked = None
+        try:
+            return self._enter_next()
+        except Exception as e:
+            f = self._picked and self.db.one("SELECT status, name FROM files WHERE id=?", (self._picked,))
+            if not f or f["status"] not in ("ready", "entering"):
+                raise
+            self.db.set_file(self._picked, "needs_review", reason=f"The program could not enter this order ({type(e).__name__}). "
+                             + ("Look in the ERP whether it is there. " if f["status"] == "entering" else "Nothing was typed. ")
+                             + "Press Approve to try once more, or Skip this file.")
+            self.db.event("error", traceback.format_exc()[-700:], self._picked)
+            self._drop_adapter()
+            self._pause(f"{f['name']} could not be entered: see Needs you")
+            return True
+
+    def _claude_not_ready(self):
+        if not claude_cli.find_binary():
+            return "Claude was not found on this PC."
+        until, cap = self.db.kv_get("claude_blocked_until"), settings.load()["claude"]["max_calls_per_hour"]
+        if (until and until > time.time()) or claude_cli.calls_last_hour(self.db) > max(cap - 5, 0):
+            return "Claude's usage limit is reached for now."
+        return None
+
+    def _before_save(self, row, values, first):
+        """Called by the adapter before every Save of the first order of a format. Returns only when Claude says the form is right."""
+        def check(snapshot):
+            try:
+                notes = firstcheck.record(self.db, first["key"]).get("notes", [])
+                prompt = firstcheck.prompt_for(self._load(row), values, snapshot, notes)
+                reply = self.checker(self.db, firstcheck.SYSTEM, prompt, firstcheck.SCHEMA)
+                ok = reply["ok"] is True and not reply.get("problems")
+            except Exception as e:
+                err = CheckStop(f"Claude could not check this first order ({type(e).__name__}: {str(e)[:200]})")
+                raise err
+            if not ok:
+                err = CheckStop("Claude found a problem before Save: " + "; ".join(reply.get("problems") or ["the form does not match the PDF"])[:600])
+                err.report, err.ask_person = reply, True
+                raise err
+            first["checked"] += 1
+            self.db.event("info", f"Claude checked the first order of this format before Save ({snapshot.get('stage') or 'order'}): correct", row["id"])
+        return check
+
+    def _check_stopped(self, row, values, first, e, committed):
+        """Claude said stop (or could not be asked). Keep its instructions with the format; the order goes back to a person."""
+        fid = row["id"]
+        saved = ("ERP problem AFTER Save: " + self._saved_note(fid, len(values["lines"]))) if committed else ""
+        if e.report is None:
+            if committed:
+                self.db.set_file(fid, "needs_review", reason=saved + f"{e}. Check the ERP, then approve to enter only what is missing.")
+            else:
+                self.db.set_file(fid, "ready", reason=None)
+            self._pause(f"{e}. " + ("Check the ERP. " if committed else "Nothing was saved. ") + "Press Resume when Claude is available.")
+            return True
+        rep = e.report
+        how = str(rep.get("instructions") or "")[:700]
+        firstcheck.note(self.db, first["key"], "problems found", f"{e} How to enter it: {how}")
+        fixed = []
+        try:
+            doc = self._load(row)
+            ex = json.loads(row["extracted_json"])
+            good, _ = autofix.verified(doc, ex, rep.get("corrections"))          # only values really printed on the PDF
+            if good:
+                after = autofix.apply(ex, good)
+                fixed = after["autofixed"]
+                self.db.set_file(fid, extracted_json=json.dumps(after))
+            fmt = recipe.get_format(row["format_id"]) if rep.get("pdf_reading_wrong") and row["format_id"] and not committed else None
+            if fmt:                                      # the saved format misreads: Claude rewrites it (a person approves it once)
+                self._to_cluster(fid, doc, fmt, 1.0, repair=[str(x) for x in rep.get("problems", [])][:8] + [how])
+        except Exception:
+            self.db.event("warn", "Claude's corrections could not be used: " + traceback.format_exc()[-300:], fid)
+        self.db.set_file(fid, "needs_review", reason=saved + f"{e}. How to enter it properly: {how} "
+                         + (f"Already corrected on this form: {'; '.join(fixed)[:300]}. " if fixed else "")
+                         + "Check the values, then press Approve (Claude checks again), or enter it in the ERP and press Skip this file.")
+        self._pause(f"{row['name']}: Claude stopped the first order of this format. See Needs you.")
+        return True
+
+    def _enter_next(self):
         row = self.db.one("SELECT f.* FROM files f JOIN batches b ON b.id=f.batch_id WHERE f.status='ready' AND b.status='running' "
                           "ORDER BY f.id LIMIT 1")
         if not row:
             self._finish_batches()
             return False
-        fid = row["id"]
+        fid = self._picked = row["id"]
         ex = json.loads(row["extracted_json"])
         values = {"header": ex["header"], "lines": ex["lines"]}
         try:
@@ -1404,11 +1609,22 @@ class Engine:
         except Exception as e:                                      # not signed in, no browser, server error: the order waits, a person is told
             self._drop_adapter()
             self.db.event("warn", f"the ERP could not be opened: {e}", fid)
-            self._pause(f"The ERP could not be opened, nothing was typed. Press Open ERP, sign in, then press Resume. ({e})")
+            self._pause(f"{e}. Nothing was typed. Sign in with Open ERP, then press Resume." if getattr(e, "stop_batch", False)
+                        else f"The ERP could not be opened, nothing was typed. Press Open ERP, sign in, then press Resume. ({e})")
             return True
         if problem:                                     # this file only: the window (and the sign-in) stays for the next one
             self.db.set_file(fid, "needs_review", reason=problem)
             return True
+        first = None
+        if not rehearsal and getattr(self.adapter, "supports_check", False) and settings.load().get("first_entry_check", True):
+            k = firstcheck.key(row["format_id"], row["cluster_id"], values["header"])
+            if not firstcheck.passed(self.db, k):
+                why = self.check_ready()
+                if why:
+                    self._pause(f"{why} This is the first order of its format, so Claude must check it before it is saved. Nothing was typed. "
+                                "Press Resume later.", level="warn")
+                    return True
+                first = {"key": k, "checked": 0}
         # Claim the file in ONE statement that also checks the batch is still running: a Stop, Pause or Cancel pressed while the ERP was
         # being looked at (above) is never undone. The stop flag is NOT cleared here; only Start / Resume / Continue clear it.
         claimed = self.db.run("UPDATE files SET status='entering', reason=NULL, updated=? WHERE id=? AND status='ready' AND "
@@ -1423,6 +1639,8 @@ class Engine:
         self.current = row["name"]
         rec = dict(file_id=fid, po_key=po_key, mode="rehearsal" if rehearsal else "live", ts=time.time(), ok=0, committed=0)
         try:
+            if first:
+                self._open_adapter().before_save = self._before_save(row, values, first)
             res = self._open_adapter().enter(values, rehearsal, self.abort, f"f{fid}", skip_lines=skip, hook=None if rehearsal else self._line_hook(fid),
                                      skip_stages=skip_stages, known=known)
         except Aborted:
@@ -1448,6 +1666,17 @@ class Engine:
             if isinstance(e, BrowserClosed) and not committed:     # a person closed the window: nothing was saved, nothing is wrong
                 self.db.set_file(fid, "ready", reason=None)
                 self._window_closed(fid)
+                return True
+            if isinstance(e, CheckStop):
+                self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None),
+                               **{**rec, "committed": int(bool(committed))})
+                self.db.event("warn", str(e), fid)
+                return self._check_stopped(row, values, first, e, committed)
+            if getattr(e, "stop_batch", False) and not committed:
+                self.db.set_file(fid, "ready", reason=None)
+                self.db.event("error", str(e), fid)
+                self._drop_adapter()
+                self._pause(f"{e}. Nothing was saved. Sign in with Open ERP, then press Resume.")
                 return True
             rec["committed"] = int(bool(committed) and not rehearsal)
             self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
@@ -1480,6 +1709,8 @@ class Engine:
             return True
         finally:
             self.current = None
+            if first and self.adapter is not None:
+                self.adapter.before_save = None
         rec.update(committed=int(bool(res.committed) and not rehearsal), erp_ref=res.erp_ref, typed_json=json.dumps(values), readback_json=json.dumps(res.readback),
                    screenshot=res.screenshot, message=res.message)
         if res.rehearsal:
@@ -1489,10 +1720,14 @@ class Engine:
         elif res.ok:
             self.db.insert("entries", **{**rec, "ok": 1})
             self.db.set_file(fid, "entered", reason=f"ERP reference {res.erp_ref}" if res.erp_ref else None)
+            if first and first["checked"]:
+                firstcheck.note(self.db, first["key"], "passed")
+                self.db.event("info", "this format is noted as checked: its next orders are entered without the check", fid)
             self._learn(fid)
             sig = self._adapter_sig()
-            if settings.load()["entry"].get("pause_after_first_live", True) and self.db.kv_get("live_verified") != sig:
+            if (settings.load()["entry"].get("pause_after_first_live", True) or self.db.kv_get("check_first_live")) and self.db.kv_get("live_verified") != sig:
                 self.db.kv_set("live_verified", sig)
+                self.db.kv_set("check_first_live", False)
                 self._pause(f"The first real order with this ERP setup ({row['name']}) is entered. Practice mode cannot test everything "
                             "(for example lines 2 and later), so open it in the ERP and check it by eye, then press Resume.")
         else:
@@ -1727,7 +1962,7 @@ class Engine:
             "formats": sorted(groups.values(), key=lambda g: -g["n"]),
             "needs": {"approve": pc.get("awaiting_approval", 0), "stuck": pc.get("needs_paste", 0), "review": allc.get("needs_review", 0),
                       "failed": allc.get("failed", 0) + allc.get("error", 0), "waiting_claude": pc.get("waiting", 0) + pc.get("running", 0)},
-            "erp_window": self.erp_window, "erp_login_wait": self.login_wait, "boot": self.boot, "erp_closed_pause": bool(act and act["status"] == "paused" and str(act["pause_reason"] or "").startswith(WINDOW_CLOSED)),
+            "erp_window": self.erp_window, "erp_login_wait": self.login_wait, "erp_login_message": self.login_message, "boot": self.boot, "erp_closed_pause": bool(act and act["status"] == "paused" and str(act["pause_reason"] or "").startswith(WINDOW_CLOSED)),
             "claude": claude_cli.usage_summary(self.db), "last_error": self.last_error, "current": self.current,
             "inbox": str(paths.INBOX), "queue": str(paths.QUEUE), "version": updater.version(),
         }

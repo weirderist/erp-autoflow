@@ -21,6 +21,7 @@ DEFAULTS = {
     "match_auto": 0.98,        # at or above: read locally with the saved format, no Claude call
     "match_one_agent": 0.90,   # below match_auto but at or above this: 1 agent; below: 2 agents
     "cluster_jaccard": 0.55,   # how alike two unknown PDFs must be to count as one new format
+    "first_entry_check": True,    # Claude checks the first real order of every format before each Save
     "autofix": True,          # Claude reads doubtful or incomplete values from the PDF text before a person is asked
     "review_first_n": 0,       # after a format is approved, this many further files are reviewed by a person (0: only new formats and difficult orders reach a person)
     "ocr": {"dpi": 300, "conf_min": 80, "psm": 6, "lang": "eng", "tesseract_cmd": ""},
@@ -37,7 +38,7 @@ DEFAULTS = {
     "mask": {"digits": True, "terms_file": "config/mask_terms.txt"},
     "entry": {
         "adapter": "mock",             # mock (nothing touches an ERP) | playwright (real browser)
-        "rehearsal": True,             # fill the form but do not press Save
+        "rehearsal": False,            # True = practice: fill the form but do not press Save
         "delay_s": 1.0,                # pause between records
         "browser_channel": "chrome",   # chrome | msedge | "" (bundled chromium)
         "headless": False,
@@ -46,6 +47,8 @@ DEFAULTS = {
         "pause_on_failure": True,
         "adapter_config": "config/erp_adapter.json",
     },
+    "harmless_popups": [],     # phrases of ERP messages that are closed with OK even with a danger word (Settings page)
+    "stop_popups": [],         # extra words that make an ERP message stop the order (besides dsl.DANGER_WORDS): one per line (Settings page)
     # a purchase order counts as entered when these header fields match an earlier entry
     "duplicate_key": ["buyer", "po_number"],
 }

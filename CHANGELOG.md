@@ -1,3 +1,15 @@
+## 0.7.0
+- Fewer Claude calls: a saved format that reads a file completely, with a printed total confirming it, is used without asking; Claude is not asked what it cannot change, or twice in vain.
+- The first real order of every format is checked by Claude before each Save; a problem stops it with instructions that stay with the format. Buyer formats shows which are checked.
+- No more repeating: a PDF or format request that crashes the program goes to a person; a repaired format replaces the broken one; an order that cannot be prepared goes to Needs you.
+
+## 0.6.0
+- The program signs in to the ERP by itself with the saved user name and password, with strict limits (never twice after a wrong password, at most 6 an hour, stops if the ERP keeps signing out). Signing in by hand still works.
+- LIVE is the default. On the first start of this version on a connected PC it switches to LIVE once, and the first real order is entered alone for you to check.
+- One mode button on Home, with the current mode in large text. Practised files are queued automatically when you switch to LIVE.
+- Settings: harmless pop-up texts. Screenshots older than 30 days are deleted at start.
+- Orders with several colours: the read-back adds up the rows of each size.
+
 ## 0.5.2
 - After an update the window loads the new screen files (it could keep showing the old ones).
 
