@@ -1,3 +1,6 @@
+## 0.8.2
+- First real shipment: a switched-off box with the same hint text (Quantity) is no longer chosen, and when several boxes match, Claude's suggestion is used.
+
 ## 0.8.1
 - The update to 0.8.0 was undone on PCs with their own copy of the ERP step file: the check now judges the file as the program runs it.
 

@@ -88,9 +88,9 @@ function stylePage() {
 function shipmentPage() {
   const style = S.styles.find(s => s.ref === cur.ref), done = S.ships.find(s => s.ref === cur.ref);
   const ro = v => `<input readonly value="${v}">`;
-  app.innerHTML = `<h3>Shipment Entry</h3>Order No ${ro(cur.ref)} Style ${ro(style.style)}<br>
+  app.innerHTML = `<h3>Shipment Entry</h3>Order No ${ro(cur.ref)} Style ${ro(style.style)} Quantity <input disabled id=txtQuantity placeholder="Quantity" value="${cur.qty}"><br>
     <input placeholder="Ass.No"><input placeholder="ShipDate">Destination <span class=select2-container><span class=select2-selection>GERMANY</span></span>
-    Port <span class=select2-container><span class=select2-selection>TUTICORIN</span></span><input placeholder="Quantity"><input placeholder="Dely Date">
+    Port <span class=select2-container><span class=select2-selection>TUTICORIN</span></span><input id=${S.qtyId} placeholder="Quantity"><input placeholder="Dely Date">
     <input placeholder="Allowance" value="50"><input placeholder="Prod Qty" readonly><button class=addline>+</button><div id=lines></div>
     <button>FILL</button><div id=assort></div><div id=detail></div><button class=ok>SAVE</button><button>CLOSE</button>`;
   const box = h => $(`input[placeholder="${h}"]`);
@@ -125,7 +125,7 @@ fetch('/state').then(r => r.json()).then(s => { S = s; list(); });
 class FakeErp:
     def __init__(self):
         self.state = {"orders": [], "styles": [], "ships": [], "saves": [], "after": {"style": "Record saved successfully..."}, "lost": [],
-                      "stays": [], "extra": ["Red"], "colours": ["Black", "Blue"], "sizes": ["S", "M"], "noReadback": False, "typed": {},
+                      "stays": [], "extra": ["Red"], "colours": ["Black", "Blue"], "sizes": ["S", "M"], "noReadback": False, "typed": {}, "qtyId": "txtShipQuantity",
                       "filled": {"ddlShipMode": "SEA", "ddlPayment": "TT", "ddlManager": "M", "ddlMerch": "N"}}
 
     def serve(self, route):
@@ -266,3 +266,32 @@ def test_an_update_is_not_refused_because_of_an_older_step_file_in_site(root, ch
     assert selfcheck.problems() == []                                          # ... and the update goes through
     a = PlaywrightAdapter()
     assert a.stage_names == ["post", "style", "shipment"]
+
+
+@pytest.mark.parametrize("name", ["txtShipQuantity", "renamed"])
+def test_a_switched_off_box_with_the_same_hint_text_is_never_chosen(world, name):
+    """The real ERP's first order stopped here: two boxes say "Quantity", one of them switched off."""
+    eng, erp = world
+    erp.state["qtyId"] = name                                    # also when the surveyed name is wrong: the one box that takes typing
+    f = go(eng)
+    assert f["status"] == "entered", f["reason"]
+    assert erp.state["ships"][0]["qty"] == "40"
+
+
+def test_claude_may_say_which_of_several_matching_boxes_is_meant(root):
+    a = PlaywrightAdapter()
+    with pw.sync_playwright() as p:
+        b = p.chromium.launch()
+        a.page = b.new_page()
+        a.page.set_default_timeout(1000)
+        a.page.set_content("<input placeholder=Quantity id=one><input placeholder=Quantity id=two>")
+        step = {"do": "fill", "selector": "#none", "try": ["input[placeholder=Quantity]"], "value": "7"}
+        state = {"rehearsal": False, "committed": False, "abort": None, "vars": {}}
+        with pytest.raises(Exception, match="Quantity|#none"):                      # two to choose from: nothing is typed by guess
+            a._steps([step], {}, dict(state))
+        assert a.page.input_value("#one") == a.page.input_value("#two") == ""
+        a.on_stuck = lambda info: {"saved": "no", "action": "retry_step", "message_is_harmless": False, "reason": "the second", "selector": "#two"}
+        a._keep_selector = lambda *x: None
+        a._steps([step], {}, dict(state))
+        assert (a.page.input_value("#one"), a.page.input_value("#two")) == ("", "7")
+        b.close()

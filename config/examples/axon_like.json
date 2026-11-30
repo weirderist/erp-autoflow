@@ -537,7 +537,7 @@
        ],
        "value": "{allowance}",
        "label": "Allowance",
-       "if_empty": "input[placeholder='Allowance' i]:visible, #txtallowance"
+       "if_empty": "#txtallowance:visible, input[placeholder='Allowance' i]:visible"
       },
       {
        "do": "fill",

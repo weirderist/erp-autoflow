@@ -929,7 +929,7 @@ class PlaywrightAdapter(Adapter):
                 self._say(f"Claude pointed at {suggested!r}, which looks like a Save button: not used. A person decides")
                 return False
         original = step.get("was") or step["selector"]
-        healed = {**step, "selector": selector, "was": original}
+        healed = {**step, "selector": selector, "was": original, "try": None}      # exactly the element Claude pointed at
         change = (f"{(st.get('stage') or '') if step.get('commit') else ''}|{original}", selector)
         if step.get("commit"):
             st.setdefault("heal", []).append(change)             # kept only once the ERP check has seen what was saved
@@ -984,7 +984,7 @@ class PlaywrightAdapter(Adapter):
                 self._check_dialog()
                 if again or not self._message_box():
                     err = StructuralError(f"{self._where(step, st)}, did not find it ({step['selector']}). Save was NOT pressed.")
-                    err.nomatch = self._matches(step, ctx) == 0
+                    err.nomatch = self._matches(step, ctx) != 1        # none, or several: Claude may say which is meant
                     raise err from None
                 self._close_ok_boxes()                       # a harmless message was in the way: OK, then look once more
 
@@ -1221,7 +1221,8 @@ class PlaywrightAdapter(Adapter):
                 if box:
                     raise self._unknown_message(box[0])
                 err = StructuralError(self._failure(step, ctx, st, e))
-                err.nomatch = self._matches(step, ctx) == 0
+                # the element was not there, there were several, or the one found would not take it: Claude may point at the right one
+                err.nomatch = self._matches(step, ctx) != 1 or "Timeout" in type(e).__name__
                 raise err from None
 
     def _failure(self, step, ctx, st, e):
@@ -1238,17 +1239,32 @@ class PlaywrightAdapter(Adapter):
         return f"{self._where(step, st)}, {what}" + (f" ({shown})" if shown else "")
 
     def _first_present(self, step, ctx):
-        """"try": [selectors] = ways to find the same thing (what the screen shows first, internal names after). The first one that is
-        visible is used; if none shows up in time, the step's own selector stays and fails with its name."""
+        """"try": other ways to find the same thing. For a box or a button the surveyed name comes first and what the screen shows is the
+        fallback; for a Save the words on the button come first. Only elements that are visible count (a box must also accept typing: the
+        real shipment screen has a switched-off "Quantity" box beside the one to fill). Typing and Save need exactly ONE; if no way gives
+        that, the step's own selector stays, fails with its name, and Claude is asked."""
         key = "table" if step["do"] == "fill_grid" else "selector"
-        ways = list(step["try"]) + ([step[key]] if step.get(key) else [])
+        own, hints = [step[key]] if step.get(key) else [], list(step["try"])
+        ways = hints + own if step.get("commit") else own + hints
+        typing = step["do"] in ("fill", "type", "select", "check")
+
+        def usable(el):
+            try:
+                return el.is_visible() and (not typing or el.is_editable())
+            except Exception as e:
+                if _closed(e):
+                    raise
+                return False
         end = time.monotonic() + (step.get("timeout_ms", 1500) if step.get("optional") else self.timeout) / 1000
         while True:
             for sel in ways:
                 try:
                     found = self._loc(sel, ctx, step.get("in_row"), step.get("in_row_contains", False))
-                    if found.count() and found.first.is_visible():
-                        return {**step, key: sel, "was": step.get("was") or step.get(key), "try": None}
+                    n = found.count()
+                    good = [k for k in range(min(n, 12)) if usable(found.nth(k))]
+                    if good and (len(good) == 1 or not (typing or step.get("commit"))):
+                        pick = sel if n == 1 or key == "table" else f"{sel} >> nth={good[0]}"
+                        return {**step, key: pick, "was": step.get("was") or step.get(key), "try": None}
                 except Exception as e:
                     if _closed(e):
                         raise BrowserClosed("the ERP window was closed")
