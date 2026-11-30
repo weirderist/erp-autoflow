@@ -1,3 +1,6 @@
+## 0.9.0
+- The program repairs itself: when an order stops for good because of the ERP page, Claude Code changes a copy of the program, the program checks that nothing about saving, checking or typed values changed, runs all its tests, applies the repair, restarts and carries on. Other orders go on meanwhile; a repair takes an hour or more. If any check fails, nothing changes and the order stays in Needs you. Needs a current Claude Code. Off switch: "self_fix": false in data/local_settings.json.
+
 ## 0.8.5
 - The Shipment stage no longer stops on the order list: the list's row (its Ref No holds the style code) was taken for the style's row. A style that did not save is no longer reported as entered.
 

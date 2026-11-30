@@ -208,6 +208,19 @@ def ask_json(db, system, prompt, schema, kind="learn", fast=False, images=()):
     return _call(db, system, prompt, kind, None, parse, schema=schema, model=model, effort=effort, images=images)
 
 
+def edit_command(cfg, empty_mcp):
+    """The ONE call with tools: file tools only, confined to the working folder; no commands, no web, no settings, nobody to widen it."""
+    return [find_binary(), "-p", "--model", cfg.get("learn_model") or cfg["model"], "--effort", cfg.get("learn_effort") or cfg["effort"],
+            "--output-format", "json", "--restricted", "--tools", "Read,Grep,Glob,Edit", "--permission-mode", "acceptEdits",
+            "--permission-prompts", "none", "--strict-mcp-config", "--mcp-config", str(empty_mcp),
+            "--disable-slash-commands", "--no-session-persistence"]
+
+
+def edit_code(db, folder, prompt):
+    """Self-repair (selffix.py): Claude edits files in `folder`, a throw-away copy of the program. Its words are not used."""
+    return _call(db, None, prompt, "selffix", None, lambda obj: None, folder=folder)
+
+
 def _with_images(cmd, prompt, images):
     """Pictures go in as one stream-json user message on stdin (tools stay off, nothing is written to disk)."""
     cmd[cmd.index("--output-format") + 1] = "stream-json"
@@ -230,7 +243,7 @@ def _result_line(out):
     return None
 
 
-def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None, effort=None, images=()):
+def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None, effort=None, images=(), folder=None):
     cfg = settings.load()["claude"]
     if not find_binary():
         raise ClaudeUnavailable("Claude Code is not installed on this PC (command 'claude' not found)")
@@ -244,6 +257,10 @@ def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None,
 
     paths.CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
     cmd = command(cfg, schema, system, model, effort)
+    timeout, cwd = cfg["timeout_s"], str(paths.CLAUDE_CWD)
+    if folder:
+        cmd = edit_command(cfg, paths.CLAUDE_CWD / "no_mcp.json")
+        timeout, cwd = 1800, str(folder)
     if images:
         cmd, prompt = _with_images(cmd, prompt, images)
     t0 = time.time()
@@ -251,11 +268,11 @@ def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None,
                cache_write=0, cost_usd=0.0, seconds=0.0, error=None)
     try:
         cp = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=cfg["timeout_s"], cwd=str(paths.CLAUDE_CWD), env=_child_env())
+                            timeout=timeout, cwd=cwd, env=_child_env())
     except subprocess.TimeoutExpired:
         rec.update(seconds=time.time() - t0, error="timeout")
         db.insert("claude_calls", **rec)
-        raise ClaudeError(f"claude did not answer within {cfg['timeout_s']} s")
+        raise ClaudeError(f"claude did not answer within {timeout} s")
     rec["seconds"] = time.time() - t0
     out, err = (cp.stdout or "").strip(), (cp.stderr or "").strip()
     try:

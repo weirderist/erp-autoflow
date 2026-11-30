@@ -133,6 +133,9 @@ def check(root=None, branch=BRANCH):
     cur_branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
     state = ("diverged" if ahead and behind else "ahead" if ahead else "other_branch" if cur_branch != branch else "dirty" if _dirty(root) else "clean")
     changes = _git(root, "log", "--format=%s", "-n", "15", f"HEAD..{REMOTE}/{branch}").splitlines() if behind else []
+    if state == "dirty":
+        from . import selffix
+        state = "clean" if selffix.only_repair(root) else state          # the program's own repair is not "files changed on this PC"
     return {"available": head != remote or state != "clean", "state": state, "signature": "required" if signers_file().exists() else "not checked",
             
             "diverged": ahead > 0 and behind > 0, "behind": behind, "ahead": ahead,
@@ -229,6 +232,8 @@ def apply(root=None, busy=lambda: None, db=None, branch=BRANCH, pip=_pip, selfch
             db_backup = str(paths.DATA / "backups" / f"pre-update-{ts}.db")
         except Exception as e:                       # a failed backup must stop the update: the database is the one irreplaceable thing
             raise UpdateError(f"could not back up the database first, nothing was changed: {e}")
+    from . import selffix
+    repair = selffix.revert(root)                    # the release replaces a repair; put back below if the update is undone
     kept = _preserve(root, ts) if info["state"] != "clean" else []
     new_reqs = False
     try:
@@ -257,6 +262,7 @@ def apply(root=None, busy=lambda: None, db=None, branch=BRANCH, pip=_pip, selfch
                 pip(root)
         except Exception as pe:
             warn = f" (could not reinstall the old packages: {pe})"
+        selffix.reapply(root, repair)
         raise UpdateError(f"update undone, the old version is back. Reason: {e}{warn}")
     h = _history(); h.append({"from": old, "to": _git(root, "rev-parse", "HEAD"), "ts": time.time(), "version": version(root), "kept": kept, "db_backup": db_backup, "signature": sig}); _save_history(h)
     msg = f"Updated to version {version(root)}."
@@ -295,6 +301,8 @@ def rollback(root=None, busy=lambda: None, restore_data=False, pip=_pip):
     h = _history()
     if not h:
         raise UpdateError("there is no earlier version recorded on this PC")
+    from . import selffix
+    selffix.revert(root)
     if _dirty(root):
         raise UpdateError("program files were changed on this PC: nothing was changed")
     last = h[-1]

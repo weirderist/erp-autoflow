@@ -20,14 +20,20 @@ they drop PDFs in `inbox/`, press Start/Pause/Resume in the local GUI, and watch
   total or the first-order check will confirm the figures. Missing or doubtful information, and a second repair of a layout, go to a person.
 - **Do not ask the ERP vendor or the IT team** for anything (user's rule). Learn the form by recording it (`playwright codegen`).
 - **What Claude (`claude -p`) may do:** write recipes and fix doubtful values from MASKED text (digits and `site/mask_terms.txt` terms hidden); and check
-  the FIRST real order of every format before each Save (`erpflow/firstcheck.py`), where it sees that one order's real digits (terms still hidden). It has no
-  tools and never drives the browser; no prose reply is ever used. Passwords and hidden boxes are never read. The API key must stay stripped from the child env
+  the FIRST real order of every format before each Save (`erpflow/firstcheck.py`), where it sees that one order's real digits (terms still hidden). Apart from self-repair
+  below, it has no tools; it never drives the browser and no prose reply is ever used. Passwords and hidden boxes are never read. The API key must stay stripped from the child env
   (tests check this).
 - **Stuck handling** (`erpflow/stuck.py`, owner's decision 2026-11-30, the one UNMASKED call): when live entry stops, one Sonnet call sees the stage, the
   error, a screenshot, the page text and an element list. The program acts, only from a whitelist: OK on a harmless box, look in the ERP again, retry a step
   that does not save, or use another selector it has checked itself. Never: press Save again, pass a danger/`SAVE_DENY` word, act on `saved: unknown`, or
   believe `saved: yes` without the `verify` look. One call per stop, one recovery per stage, wait (not Needs you) at the usage limit, never a sign-in page.
   Accepted selectors go to `site/erp_adapter.json` (`selector_overrides`); confirmed harmless texts go to Settings `harmless_popups` (a phrase excuses only itself).
+- **Self-repair** (`erpflow/selffix.py`, owner's decision 2026-11-30, fully automatic, no person approves): an order stopped for good by the ERP
+  page starts `claude -p --restricted` beside the entry work (applied only between orders): it edits a COPY of the program (file tools only, no shell or web, no .env/site/data). Only
+  `erp/dsl.py` and `config/examples/*.json` may change; locked and checked by the program: what presses Save, ERP message judging, value checks,
+  typed values, read-back, addresses, new clicks on Save-like things, imports, and every test. The whole suite must pass; then it is applied,
+  selfcheck runs, the program restarts and the batch carries on. Once per kind of stop, 3 a day; an official update removes the repair. The page
+  text of the stop is written into the copy for that call and deleted with it. Never widen the locks to let a repair through.
 - **ERP messages:** a danger word (`dsl.DANGER_WORDS`) or a Settings stop word stops the order; harmless phrases win; anything else gets OK. Directly
   after a Save, a refusing (`SAVE_DENY`) or unknown (not `SAVE_DONE`/`allow`) message also stops, and NO message is not an error: the stage's `verify`
   steps look in the ERP, and only what is seen counts as saved. A step whose Save was pressed is never typed again.

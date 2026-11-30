@@ -23,6 +23,7 @@ DEFAULTS = {
     "cluster_jaccard": 0.55,   # how alike two unknown PDFs must be to count as one new format
     "first_entry_check": True,    # Claude checks the first real order of every format before each Save
     "claude_stuck_help": True,    # when live entry stops, Claude looks at the ERP page (not masked) before a person is asked
+    "self_fix": True,             # an order that stops for good on the ERP page: Claude Code repairs the program (selffix.py), no one asked
     "auto_approve_formats": True,  # a new format that reads its sample with no problem at all is used without asking a person
     "autofix": True,          # Claude reads doubtful or incomplete values from the PDF text before a person is asked
     "review_first_n": 0,       # after a format is approved, this many further files are reviewed by a person (0: only new formats and difficult orders reach a person)

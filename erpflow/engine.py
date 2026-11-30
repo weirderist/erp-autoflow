@@ -32,9 +32,9 @@ import time
 import traceback
 from pathlib import Path
 
-from . import autofix, envfile, firstcheck, labels, updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, settings, stuck, validate as V
+from . import autofix, envfile, firstcheck, labels, updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, selffix, settings, stuck, validate as V
 from .db import DB
-from .erp import Aborted, BrowserClosed, CheckStop, ERPError, OrderNotFound, Stopped, make_adapter
+from .erp import Aborted, BrowserClosed, CheckStop, ERPError, OrderNotFound, Stopped, StructuralError, make_adapter
 from .erp.base import STAGE_DONE, STAGE_NAMES, ClaudeWait, MissingValue, compare_values
 
 log = logging.getLogger("erpflow")
@@ -122,6 +122,11 @@ class Engine:
         self.fixer = lambda db, system, prompt, schema: claude_cli.ask_json(db, system, prompt, schema, kind="fix", fast=True)
         self.boot = time.time()              # lets the window see that the program was restarted (after an update)
         self.updating = False                # an update is being installed: nothing may start entering
+        self.repairing = None                # the thread of a self-repair in progress
+        self.entry_lock = threading.RLock()  # held while an order is entered: a repair is applied only between orders
+        self.fix_runner = selffix.run
+        self.restart = None                  # set by the server: starts the program again
+        self.last_page = {}                  # what the ERP page looked like when an order stopped (memory only)
         self.login_wait = False              # the ERP window is waiting for a person to sign in
         self.login_message = None            # why it needs a person (automatic sign-in did not work)
         self.checker = lambda db, system, prompt, schema: claude_cli.ask_json(db, system, prompt, schema, kind="check", fast=True)
@@ -345,6 +350,7 @@ class Engine:
         self.db.run("UPDATE proposals SET status='waiting' WHERE status='running'")
         if self.db.run("UPDATE batches SET status='paused', pause_reason='the program was restarted' WHERE status='running'").rowcount:
             self.db.event("warn", "the program was restarted: the batch is PAUSED, press Resume to continue")
+        self._after_repair()
 
     # After a damaged database was replaced by an older backup (or by an empty one) the program no longer KNOWS which orders it entered
     # in the last minutes (or ever). Every file that could still be typed is therefore held for a person to look at first.
@@ -1407,6 +1413,7 @@ class Engine:
     def _on_stuck(self, fid):
         """What the adapter calls when live entry stops: one Claude call -> its answer, or None (a person decides, as before)."""
         def ask(info):
+            self.last_page[fid] = {k: v for k, v in info.items() if k != "images"}        # for a repair, should this order stop for good
             if not settings.load().get("claude_stuck_help", True):
                 return None
             used = self.db.kv_get(f"stuck:{fid}") or {}
@@ -1454,6 +1461,78 @@ class Engine:
             self._pause(why)
         elif len(stopped) >= 2:
             self._pause(f"Two orders in a row stopped, so the batch waits. See Needs you. Last: {why}")
+
+    # ------------------------------------------------------------ self-repair (selffix.py)
+    def _want_repair(self, fid, sig, what):
+        """The order stopped for good on the ERP page: the program repairs itself. The other orders go on meanwhile."""
+        if self.repairing or not selffix.allowed(self.db, sig):
+            return
+        b = self.active_batch()
+        self.db.kv_set("fix_wanted", {"fid": fid, "sig": sig, "what": what, "page": self.last_page.get(fid),
+                                      "paused_by": b["pause_reason"] if b and b["status"] == "paused" else None})
+
+    def repair(self):
+        """Starts a wanted repair beside the entry work (testing it takes an hour or more). True = one was started."""
+        want = self.db.kv_get("fix_wanted")
+        if not want or self.repairing or self.updating:
+            return False
+        self.db.kv_set("fix_wanted", None)
+        self.db.event("warn", "The program is repairing itself in the background (an hour or more). It restarts by itself when done.", want["fid"])
+        self.repairing = threading.Thread(target=self._repair, args=(want,), daemon=True, name="repair")
+        self.repairing.start()
+        return True
+
+    def _repair(self, want):
+        held = []
+
+        def hold():                                     # called when the repair has passed: wait for the order being typed, start no new one
+            with self.entry_lock:
+                if self.updating:
+                    raise selffix.Refused("an update is being installed")
+                self.updating = True
+                held.append(True)
+        restarting = False
+        try:
+            changed = self.fix_runner(self.db, want, hold=hold)
+            b = self.active_batch()
+            person = b and (b["status"] == "stopped" or b["status"] == "paused" and b["pause_reason"] != want.get("paused_by"))
+            self.db.kv_set("fix_resume", {"fid": want["fid"], "resume": not person})      # never over a person's Pause or Stop
+            self.db.event("warn", f"The program repaired itself ({changed}) and starts again", want["fid"])
+            if self.restart:
+                restarting = True
+                threading.Timer(1.5, self.restart).start()
+            else:
+                self.db.event("warn", "Restart the program to use the repair", want["fid"])
+        except Exception as e:
+            self.db.event("warn", f"The program could not repair itself, so this order stays in Needs you: {str(e)[:400]}", want["fid"])
+        finally:
+            if held and not restarting:
+                self.updating = False
+            self.repairing = None
+
+    def _after_repair(self):
+        """First start after a repair: the stopped order is tried again and the work carries on. A Save that was pressed is only looked for."""
+        selffix.cleanup()                              # a repair cut off by Quit or a power cut leaves nothing behind
+        r = self.db.kv_get("fix_resume")
+        if not r:
+            return
+        self.db.kv_set("fix_resume", None)
+        fid, state = r["fid"], self.stage_state(r["fid"])
+        f = self.db.one("SELECT status, batch_id FROM files WHERE id=?", (fid,))
+        if not f:
+            return
+        if f["status"] in ("needs_review", "failed") and (not self._line_state(fid) or state["staged"] and not state["unsure"]):
+            for k in ("fail_at", "stuck", "autos", "wait_until"):
+                self.db.kv_set(f"{k}:{fid}", None)
+            self.db.set_file(fid, "ready", reason="the program repaired itself: tried again")
+            self._reopen_batch(f["batch_id"])
+        if not r["resume"]:
+            return
+        b = self.active_batch()
+        if b and b["status"] == "paused":
+            self.batch_resume(b["id"])
+        elif not b and self.db.one("SELECT 1 FROM files WHERE batch_id=? AND status='ready'", (f["batch_id"],)):
+            self.batch_start(f["batch_id"])
 
     def _later(self, fid, seconds, why):
         """Tried again by itself, nobody is asked. Nothing saved in the ERP is typed again (a Save that was pressed is only looked for)."""
@@ -1706,6 +1785,12 @@ class Engine:
         return False
 
     def enter_next(self):
+        with self.entry_lock:
+            if self.updating:
+                return False
+            return self._enter_guarded()
+
+    def _enter_guarded(self):
         self._picked = None
         try:
             return self._enter_next()
@@ -2028,6 +2113,10 @@ class Engine:
                 self._order_stopped(fid, f"{row['name']}: {what}")
             elif (touched or not isinstance(e, OrderNotFound)) and not self._autonomous():      # (the older behaviour: pause)
                 self._pause(f"{row['name']}: {what}")
+            # stopped for good, and the page (not the order's data, the sign-in or an ERP message) is what stopped it
+            if (stuck_for_good and not rehearsal and where and isinstance(e, StructuralError) and not getattr(e, "stop_batch", False)
+                    and not getattr(e, "ask_person", False)):
+                self._want_repair(fid, getattr(e, "sig", None) or where, what)
             return True
         except Exception as e:                                  # unknown state of the ERP page: assume the worst
             rec["committed"] = int(not rehearsal)
@@ -2140,7 +2229,7 @@ class Engine:
             did = False
             try:
                 self._tend_window()
-                did = self.enter_next()
+                did = self.repair() or self.enter_next()
                 if not did and self.adapter is not None and self.run_state() not in ("running", "paused") and not self.keep_open:
                     self._drop_adapter()                        # a paused batch keeps its window: nobody has to sign in again
             except Exception:

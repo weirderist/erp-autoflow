@@ -194,6 +194,7 @@ def create_app(engine=None, start_threads=True):
             subprocess.Popen(["cmd", "/c", str(bat), "quiet" if quiet else "window"], cwd=str(paths.CODE_ROOT), creationflags=flags)
         os._exit(0)
     app.state.restart = _restart
+    eng.restart = _restart                                  # after a self-repair
 
     def _busy():
         if eng.run_state() == "running" or eng.current or db.one("SELECT 1 FROM files WHERE status='entering'"):
@@ -201,7 +202,7 @@ def create_app(engine=None, start_threads=True):
         return None
 
     def _refuse_if_busy(verb):
-        why = _busy() or ("An update is being installed." if eng.updating else None)
+        why = _busy() or ("An update or repair is being installed." if eng.updating else None)
         if why:
             raise HTTPException(400, why.replace("then try again.", f"then {verb}."))
 
