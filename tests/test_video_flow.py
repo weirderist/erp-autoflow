@@ -142,12 +142,15 @@ def shipped():
 
 
 def old_survey_copy():
-    """A company's copy made from the first survey: four stages, no "flow" mark, no look-after-Save steps."""
-    cfg = json.loads((paths.CODE_ROOT / "tests" / "fixtures" / "staged_flow.json").read_text(encoding="utf-8"))
-    cfg.pop("flow")
-    for s in _walk_steps(cfg["entry"]):
-        s.pop("verify", None)
-        s.pop("remove", None)
+    """A company's copy of the step file exactly as release 0.7.0 shipped it."""
+    cfg = json.loads((paths.CODE_ROOT / "tests" / "fixtures" / "survey_070.json").read_text(encoding="utf-8"))
+
+    def short(steps):
+        for step in steps or []:
+            if step.get("optional"):
+                step["timeout_ms"] = 600
+            short(step.get("steps"))
+    short(cfg["entry"])
     return cfg
 
 
@@ -246,3 +249,20 @@ def test_a_half_entered_order_continues_from_the_shipment(world):
 def test_the_shipped_step_file_is_safe():
     cfg = shipped()
     assert adapter_problems(cfg) == [] and [s["name"] for s in _walk_steps(cfg["entry"]) if s.get("do") == "stage"] == ["post", "style", "shipment"]
+
+
+@pytest.mark.parametrize("change", ["as shipped", "own address", "other style Save button"])
+def test_an_update_is_not_refused_because_of_an_older_step_file_in_site(root, change):
+    """The office PC's update was undone: the self-check judged the site/ file as it lies on disk, not as the program runs it."""
+    from erpflow import selfcheck
+    cfg = json.loads((paths.CODE_ROOT / "tests" / "fixtures" / "survey_070.json").read_text(encoding="utf-8"))
+    assert adapter_problems(json.loads(json.dumps(cfg)))                     # on disk it does not meet today's rules ...
+    if change == "own address":
+        cfg["base_url"] = "http://erp.example.org"
+    if change == "other style Save button":
+        [s for s in _walk_steps(cfg["entry"]) if s.get("commit")][1]["selector"] = "#theirOwnSave"
+    paths.SITE.mkdir(parents=True, exist_ok=True)
+    (paths.SITE / "erp_adapter.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert selfcheck.problems() == []                                          # ... and the update goes through
+    a = PlaywrightAdapter()
+    assert a.stage_names == ["post", "style", "shipment"]

@@ -147,10 +147,10 @@ def bring_up_to_date(cfg):
     """A step file made from the first survey of this ERP (same Order Save, no "flow" mark) does not match how the ERP really works after
     the Style: there the shipment is opened from the style's row and ONE Save stores quantities and rates. Those parts are taken from the
     shipped example; the company's own Order and Style steps, address and sign-in stay. -> True when it was changed."""
-    if cfg.get("flow") or ("#btnAdd", None) not in _save_clicks_of(cfg):
+    if cfg.get("flow") or not (("#btnAdd", None) in _save_clicks_of(cfg) or "#tMbody" in json.dumps(cfg)):   # this ERP's order list
         return False
     shipped = next((c for c in (json.loads(f.read_text(encoding="utf-8")) for f in sorted((paths.CODE_ROOT / "config" / "examples").glob("*.json")))
-                    if c.get("flow") and ("#btnAdd", None) in _save_clicks_of(c)), None)
+                    if c.get("flow") and "#tMbody" in json.dumps(c)), None)
     new = shipped and next((s for s in _walk_steps(shipped.get("entry")) if s.get("do") == "stage" and s.get("name") == "shipment"), None)
     loop = next((s for s in _walk_steps(cfg.get("entry")) if s.get("do") == "for_each"
                  and any(x.get("name") == "shipment" for x in s.get("steps", []))), None)
@@ -192,6 +192,18 @@ def borrow_verify(cfg):
                 s["recheck"] = src["recheck"]
             done.append(s["name"])
     return done
+
+
+def prepare(cfg):
+    """A step file as the program RUNS it, whatever its age. The adapter and the update self-check both go through here: a check of the
+    file as it lies on disk refused every update on a PC with an older copy. Changes `cfg` and returns the version to write back."""
+    if bring_up_to_date(cfg):
+        log.info("step file: the shipment and read-back steps are now the program's own (one Save for quantities and rates)")
+    source = json.loads(json.dumps(cfg))                  # what a corrected selector is written back into
+    borrowed = borrow_verify(cfg)
+    if borrowed:
+        log.info("step file has no verify steps for %s: using the program's own", ", ".join(borrowed))
+    return source
 
 
 def _doing(step):
@@ -364,12 +376,7 @@ class PlaywrightAdapter(Adapter):
         if not f.exists():
             raise StructuralError(f"ERP adapter config {f} not found")
         self.cfg = json.loads(f.read_text(encoding="utf-8"))
-        if bring_up_to_date(self.cfg):
-            log.info("step file %s: the shipment and read-back steps are now the program's own (one Save for quantities and rates)", f.name)
-        self.source = json.loads(json.dumps(self.cfg))                  # what a corrected selector is written back into
-        borrowed = borrow_verify(self.cfg)
-        if borrowed:
-            log.info("step file %s has no verify steps for %s: using the program's own", f.name, ", ".join(borrowed))
+        self.source = prepare(self.cfg)
         bad = adapter_problems(self.cfg)
         if bad:
             raise StructuralError(f"ERP adapter {f.name} is not safe to run: " + "; ".join(bad))

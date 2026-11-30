@@ -18,10 +18,11 @@ def problems():
         out.append(f"settings: {e}")
     f = settings.resolve(settings.load()["entry"]["adapter_config"]) if not out else None
     if f is not None and f.exists():
-        from .erp.dsl import adapter_problems
+        from .erp.dsl import adapter_problems, prepare
         try:
             cfg = json.loads(f.read_text(encoding="utf-8"))
-            out += [f"{f.name}: {m}" for m in adapter_problems(cfg)]
+            prepare(cfg)                             # judged as the program will run it, never as it lies on disk
+            out +=[f"{f.name}: {m}" for m in adapter_problems(cfg)]
         except Exception as e:
             out.append(f"{f.name}: cannot be read ({e})")
     try:

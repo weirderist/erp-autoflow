@@ -1,3 +1,6 @@
+## 0.8.1
+- The update to 0.8.0 was undone on PCs with their own copy of the ERP step file: the check now judges the file as the program runs it.
+
 ## 0.8.0
 - The program now follows the ERP's real process: after the Style, the shipment is opened from the style's row and one SAVE stores sizes and rates (no separate rate step). The ERP's own Allowance is kept. An office copy of the old step file gets these steps by itself. An order that was saved but cannot be read back is listed for one look and the batch goes on.
 - From a screen recording of the real ERP: extra colours of a style are taken off the form; rates are set before the shipment's one Save; the shipment window is no longer closed by Escape; the FILL button is not used; an order typed by a person with the PO only in the Ref No is not entered a second time; slow pages are waited for. An unchanged older copy of the step file is brought up to date by itself.

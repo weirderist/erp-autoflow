@@ -426,7 +426,7 @@ def test_a_step_file_copied_before_this_version_gets_the_look_after_save_steps(r
     for s in _walk_steps(cfg["entry"]):                        # a changed Save button: nothing fits, so the program says what is missing
         if s.get("commit"):
             s["selector"] = "#somethingElse"
-    (paths.CONFIG / "erp_adapter.json").write_text(json.dumps(cfg))
+    (paths.CONFIG / "erp_adapter.json").write_text(json.dumps(cfg).replace("#tMbody", "#anotherErpsList"))      # not this ERP
     with pytest.raises(StructuralError, match='needs "verify" steps'):
         PlaywrightAdapter()
 
