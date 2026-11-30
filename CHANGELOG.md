@@ -1,3 +1,12 @@
+## 0.10.0
+- When the ERP lists two articles of one colour and the order sheet has one article number, the other article is taken off the style form. Without a matching number it still goes to Needs you.
+- A repair may not move a value into the box of another value.
+- Learning: the ERP pages of every order that goes in are kept on this PC, and a repair is refused if anything that worked on them stops working.
+- Repairs are made in this PC's own step settings where possible (site/step_repairs.json): checked in minutes, no restart, kept across updates. Only a fault in the program itself still changes code.
+
+## 0.9.1
+- Self-repair is judged by the real ERP page: Claude gets a copy of the page where entry stopped; a repair that brings in names the page does not have, or whose changed step does not find exactly one thing on it, is refused. The repair is then tried on that order and removed again if it still stops there. No page, no repair.
+
 ## 0.9.0
 - The program repairs itself: when an order stops for good because of the ERP page, Claude Code changes a copy of the program, the program checks that nothing about saving, checking or typed values changed, runs all its tests, applies the repair, restarts and carries on. Other orders go on meanwhile; a repair takes an hour or more. If any check fails, nothing changes and the order stays in Needs you. Needs a current Claude Code. Off switch: "self_fix": false in data/local_settings.json.
 

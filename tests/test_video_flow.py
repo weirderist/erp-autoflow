@@ -2,6 +2,7 @@
 texts, table layout) and deliberately has none of the surveyed internal names after the Style: order list, + on the order's row, Style
 Entry page whose style window opens by itself, SHIPMENT INFO, + on the style's row, Shipment Entry with one SAVE for sizes and rates."""
 import json
+import os
 import time
 
 import pytest
@@ -78,7 +79,7 @@ function stylePage() {
   $$('.plus').forEach(b => b.onclick = () => { if (shipMode) later(shipmentPage); });
   if (!mine.length) later(() => {
     $('#win').innerHTML = `<div style="position:fixed;inset:0;background:#fff;overflow:auto">Add Style Entry ${s2('ddlstyle')}
-      <table id=tblcolordetails><tr><th>Combo Color</th><th>Color</th><th>Action</th></tr>${S.colours.concat(S.extra).map(c => `<tr><td>${c}</td><td>${c}</td>` +
+      <table id=tblcolordetails><tr><th>Combo Color</th><th>Color</th><th>ArticalNo</th><th>Action</th></tr>${S.colours.concat(S.extra).map((c, i) => `<tr><td>${c}</td><td>${c}</td><td>${(S.articles || [])[i] || ''}</td>` +
       `<td><button type=button>e</button><button type=button onclick="this.closest('tr').remove()">x</button></td></tr>`).join('')}</table>
       ${s2('ddlseason')}${s2('ddlCurrencyload')}<input id=txtdesc><input id=txtcertificate><input id=txtquantity value="${cur.qty}">
       <button id=btnAdd>SAVE</button><button id=shut>CLOSE</button></div>`;
@@ -322,3 +323,45 @@ def test_a_style_that_did_not_save_is_not_seen_in_the_order_lists_ref_no(world):
     f = go(eng)
     assert f["status"] != "entered" and "style was not found" in f["reason"], f["reason"]
     assert erp.state["saves"] == ["order", "style"] and "Style" not in eng.stage_state(f["id"])["saved"]
+
+
+def test_pages_of_an_order_that_went_in_are_learned_and_a_repair_must_still_work_on_them(world, tmp_path):
+    from erpflow import selffix
+    eng, erp = world
+    cfg = json.loads((paths.CONFIG / "settings.json").read_text())
+    cfg["self_fix"] = True
+    cfg["entry"]["browser_channel"] = os.environ.get("ERPFLOW_TEST_CHANNEL", "")          # the replay is a program of its own
+    (paths.CONFIG / "settings.json").write_text(json.dumps(cfg))
+    settings._cache.update(mtime=None, value=None, root=None)
+    f = go(eng)
+    assert f["status"] == "entered", f["reason"]
+    eng._drop_adapter()
+    pages = [json.loads(p.read_text(encoding="utf-8")) for p in selffix.pages_dir().glob("*.json")]
+    labels = {p["key"][2] for p in pages}
+    assert {"the Add order button", "the SHIPMENT INFO button", "Quantity", "SAVE"} <= labels, labels
+    step_file = (paths.CONFIG / "erp_adapter.json").resolve()
+    seen = selffix._replay_in(paths.CODE_ROOT, step_file, [], tmp_path)
+    bad = [json.loads((selffix.pages_dir() / n).read_text(encoding="utf-8"))["key"] for n, ok in seen.items() if not ok]
+    assert not bad, f"the unchanged program fails {len(bad)} of {len(seen)} learned pages: {bad}"
+    want = {"page": {"step_key": ["shipment", "click", "something else"]}}
+    selffix.check_learned(want, paths.CODE_ROOT, paths.CODE_ROOT, [], [], tmp_path)
+    broken = [{"stage": "shipment", "match": {"do": "click", "label": "the SHIPMENT INFO button"},
+               "set": {"selector": "#nowhere", "try": ["#nowhere-either"]}}]
+    with pytest.raises(selffix.Refused, match="stops something that works today: the SHIPMENT INFO button"):
+        selffix.check_learned(want, paths.CODE_ROOT, paths.CODE_ROOT, [], broken, tmp_path)
+
+
+@pytest.mark.parametrize("on_the_sheet", [True, False])
+def test_of_two_articles_of_one_colour_only_the_one_on_the_order_sheet_stays(world, on_the_sheet):
+    eng, erp = world
+    erp.state.update(extra=["Black"], articles=["824700", "824701", ""])             # a second Black article the order does not have
+    if on_the_sheet:
+        ex = json.loads(the_file(eng)["extracted_json"])
+        ex["lines"] = [{**line, "article_no": n} for line, n in zip(ex["lines"], ("824700", "824701"))]
+        eng.db.set_file(the_file(eng)["id"], "ready", extracted_json=json.dumps(ex))
+    f = go(eng)
+    if on_the_sheet:
+        assert f["status"] == "entered", f["reason"]
+        assert erp.state["styles"][0]["colours"] == ["Black", "Blue"]
+    else:                                                     # nothing says which one: nobody guesses
+        assert f["status"] != "entered" and "colours" in f["reason"] and erp.state["styles"] == [], f["reason"]

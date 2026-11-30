@@ -32,8 +32,8 @@ they drop PDFs in `inbox/`, press Start/Pause/Resume in the local GUI, and watch
   page starts `claude -p --restricted` beside the entry work (applied only between orders): it edits a COPY of the program (file tools only, no shell or web, no .env/site/data). Only
   `erp/dsl.py` and `config/examples/*.json` may change; locked and checked by the program: what presses Save, ERP message judging, value checks,
   typed values, read-back, addresses, new clicks on Save-like things, imports, and every test. The whole suite must pass; then it is applied,
-  selfcheck runs, the program restarts and the batch carries on. Once per kind of stop, 3 a day; an official update removes the repair. The page
-  text of the stop is written into the copy for that call and deleted with it. Never widen the locks to let a repair through.
+  selfcheck runs, the program restarts and the batch carries on. The real page is the judge: without it nothing is repaired; new ids and attribute values must be on it, and a changed failing step must find exactly one thing on it. The retried order is the trial: unless it goes in, or the failed step is now carried out, the repair is removed again. Once per kind of stop, 3 a day; an official update removes the repair. The page
+  text of the stop is written into the copy for that call and deleted with it. Never widen the locks to let a repair through. Pages seen in orders that went in are kept in `data/erp_pages` (never sent anywhere) and replayed with the old and new program: what worked must still work. A repair is preferably DATA in `site/step_repairs.json` (change how a step is found, or insert a click/wait/sleep/goto): same locks and page judging, no test run, no restart, kept across updates.
 - **ERP messages:** a danger word (`dsl.DANGER_WORDS`) or a Settings stop word stops the order; harmless phrases win; anything else gets OK. Directly
   after a Save, a refusing (`SAVE_DENY`) or unknown (not `SAVE_DONE`/`allow`) message also stops, and NO message is not an error: the stage's `verify`
   steps look in the ERP, and only what is seen counts as saved. A step whose Save was pressed is never typed again.

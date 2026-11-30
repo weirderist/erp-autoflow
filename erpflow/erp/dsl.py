@@ -34,6 +34,7 @@ In rehearsal mode the step marked commit is NOT executed: the form is screenshot
 Templates: {name}  {name|%d/%m/%Y}  {unit_price|.2f}  {env.ERP_USER}  {port}. A name that does not exist is an error (fail closed).
 """
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -91,6 +92,21 @@ ON_SCREEN_JS = r"""e => { const r = e.getBoundingClientRect(); if (!r.width || !
   return true; }"""
 FACTS_JS = r"""e => ({id: e.id || '', title: e.title || '', type: (e.getAttribute('type') || '').toLowerCase(),
   text: (['INPUT'].includes(e.tagName) ? (['button', 'submit'].includes((e.type || '').toLowerCase()) ? e.value : '') : e.innerText || '').trim().slice(0, 80)})"""
+
+
+# The page for a self-repair: what is hidden is marked, so a copy judged without styles or scripts finds what the live page finds.
+EVIDENCE_JS = """() => { const live = [...document.querySelectorAll('body *')];
+  for (const el of live) { const s = getComputedStyle(el); if (s.display === 'none' || s.visibility === 'hidden') el.setAttribute('data-erp-hidden', '1');
+    if (el.matches('input:not([type=password]):not([type=hidden]),textarea,select')) el.setAttribute('data-erp-value', el.value); }
+  const copy = document.documentElement.cloneNode(true);
+  for (const el of live) { el.removeAttribute('data-erp-hidden'); el.removeAttribute('data-erp-value'); }
+  copy.querySelectorAll('script,style,link,iframe,noscript,meta,base').forEach(el => el.remove());
+  copy.querySelectorAll('input[type=password],input[type=hidden]').forEach(el => el.removeAttribute('value'));
+  return copy.outerHTML; }"""
+
+
+def _step_key(stage, step):
+    return [stage or "", step.get("do"), step.get("label") or step.get("was") or step.get("selector") or step.get("table") or ""]
 
 
 class _StageSaved(Exception):
@@ -204,7 +220,57 @@ STYLE_ROW = 'tr:has(td:text-is("{order_ref}")):has-text("{style_code}")'
 OFF_THE_LIST = "body:not(:has(#AddnewOrd-)) "
 
 
-def prepare(cfg):
+LEARNED_STEPS = ("click", "fill", "type", "select", "select2", "check", "wait", "fill_grid")
+
+
+def repairs_file():
+    return paths.SITE / "step_repairs.json"
+
+
+def saved_repairs():
+    """This PC's own step repairs (see selffix.py). They are data, they survive updates, and a damaged file counts as none."""
+    f = repairs_file()
+    if not f.exists():
+        return []
+    try:
+        return list(json.loads(f.read_text(encoding="utf-8"))["changes"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        log.warning("%s cannot be read, so it is not used: %s", f.name, e)
+        return []
+
+
+def _step_lists(cfg):
+    """(stage name or "", list of steps) for every list of steps in a step file."""
+    def walk(steps, stage):
+        yield stage, steps
+        for s in steps:
+            inner = s.get("name") if s.get("do") == "stage" else stage
+            for key in ("steps", "verify", "recheck"):
+                if s.get(key):
+                    yield from walk(s[key], inner)
+    for part in ("find_order", "open_new", "open_existing", "entry"):
+        if cfg.get(part):
+            yield from walk(cfg[part], "")
+    if (cfg.get("readback") or {}).get("steps"):
+        yield from walk(cfg["readback"]["steps"], "readback")
+
+
+def apply_repairs(cfg, changes):
+    """{"stage": "shipment", "match": {"do": "click", "label": ".."}, "set": {..}} or {.., "insert": {a step put before the match}}.
+    A change whose step no longer exists (an update replaced it) does nothing."""
+    for change in changes:
+        for stage, steps in list(_step_lists(cfg)):
+            if change.get("stage") and stage != change["stage"]:
+                continue
+            hits = [i for i, s in enumerate(steps) if all(s.get(k) == v for k, v in change["match"].items())]
+            for i in reversed(hits):
+                if "insert" in change:
+                    steps.insert(i, dict(change["insert"]))
+                else:
+                    steps[i] = {**steps[i], **change["set"]}
+
+
+def prepare(cfg, repairs=None):
     """A step file as the program RUNS it, whatever its age. The adapter and the update self-check both go through here: a check of the
     file as it lies on disk refused every update on a PC with an older copy. Changes `cfg` and returns the version to write back."""
     if bring_up_to_date(cfg):
@@ -215,6 +281,7 @@ def prepare(cfg):
         log.info("step file has no verify steps for %s: using the program's own", ", ".join(borrowed))
     start = '"' + json.dumps(STYLE_ROW)[1:-1]              # at the start of a selector only: any copy of the file, once
     cfg.update(json.loads(json.dumps(cfg).replace(start, '"' + OFF_THE_LIST + start[1:])))
+    apply_repairs(cfg, saved_repairs() if repairs is None else repairs)       # never written back into the step file
     return source
 
 
@@ -396,7 +463,61 @@ class PlaywrightAdapter(Adapter):
         self.staged = "post" in json.dumps(self.cfg.get("entry", [])) and any(
             st.get("do") == "stage" for st in _walk_steps(self.cfg.get("entry", [])))
         self.pw = self.ctx = self.page = None
+        self.done_steps = set()       # the steps carried out for the order being typed (a repair is judged by them)
         self.timeout = self.entry_cfg["step_timeout_ms"]
+
+    learning = None                   # pages seen while typing the current order; kept only if it goes in
+
+    def reload(self):
+        """The step settings changed (a repair): read them again, keeping the signed-in window."""
+        cfg = json.loads(self.file.read_text(encoding="utf-8"))
+        source = prepare(cfg)
+        bad = adapter_problems(cfg)
+        if bad:
+            raise StructuralError(f"ERP adapter {self.file.name} is not safe to run: " + "; ".join(bad))
+        self.cfg, self.source = cfg, source
+
+    # ------------------------------------------------------------ pages learned from orders that went in (selffix.py replays them)
+    def _target(self, step, ctx):
+        """The element a step acts on."""
+        sel = step.get("table") if step.get("do") == "fill_grid" else step.get("selector")
+        if step.get("do") == "select2":
+            sel = f"{render(sel, ctx)} + .select2-container"
+        return self._loc(sel, ctx, step.get("in_row"), step.get("in_row_contains", False)).first
+
+    def _learn(self, step, ctx, st):
+        key = tuple(_step_key(st.get("stage"), step))
+        name = hashlib.sha1(json.dumps(key).encode()).hexdigest()[:20] + ".json"
+        kept = paths.DATA / "erp_pages" / name
+        if name in self.learning or kept.exists() and time.time() - kept.stat().st_mtime < 86400:      # once a day is enough
+            return
+        try:
+            target = self._target(step, ctx)
+            target.wait_for(state="visible", timeout=800)
+            target.evaluate("el => el.setAttribute('data-erp-target', '1')")
+            try:
+                html = self.page.evaluate(EVIDENCE_JS)
+            finally:
+                target.evaluate("el => el.removeAttribute('data-erp-target')")
+            secret = autologin._value("ERP_PASSWORD")
+            if secret:
+                html = html.replace(secret, "***")
+            values = {k: v for k, v in ctx.items() if isinstance(v, (str, int, float)) and k != "base_url" and "env" not in k}
+            if len(html) <= 600000:
+                self.learning[name] = {"key": list(key), "html": html, "values": values}
+        except Exception as e:                                  # learning never gets in the way of an order
+            log.debug("page not learned (%s): %s", key, type(e).__name__)
+
+    def keep_learned(self):
+        """Called when the order went in and read back right: what was seen on the way is now known to be good."""
+        learned, self.learning = self.learning or {}, None
+        folder = paths.DATA / "erp_pages"
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            for name, page in learned.items():
+                atomic.write_text(folder / name, json.dumps(page, ensure_ascii=False))
+        except OSError as e:
+            log.warning("the learned pages could not be kept: %s", e)
 
     # ------------------------------------------------------------ browser
     def start(self):
@@ -792,6 +913,8 @@ class PlaywrightAdapter(Adapter):
             e.where = self._where(step, st)
             e.sig = f"{e.where}|{step.get('selector') or step.get('table') or ''}"
             e.erp_said = self.last_said
+            e.step = {k: step.get(k) for k in ("do", "selector", "table", "label")}
+            e.step_key = _step_key(st.get("stage"), step)
 
     # ------------------------------------------------------------ stuck: Claude looks, the program acts
     def _can_ask(self, e, step, st, check_commit):
@@ -1040,6 +1163,8 @@ class PlaywrightAdapter(Adapter):
             do = step["do"]
             if step.get("try"):
                 step = self._first_present(step, ctx)
+            if self.learning is not None and do in LEARNED_STEPS and not step.get("optional") and step.get("state") != "hidden":
+                self._learn(step, ctx, st)
             if do in ACTIONS:                                # the program moves on: the answer to the last Save has been dealt with
                 self._saving, self._confirm, self._allow = False, None, ()
             if step.get("commit") and check_commit:
@@ -1225,6 +1350,7 @@ class PlaywrightAdapter(Adapter):
                     self._until(same, step)
                 else:
                     raise StructuralError(f"unknown step type {do!r}")
+                self.done_steps.add(tuple(_step_key(st.get("stage"), step)))        # really carried out (a skipped step is not here)
             except (Aborted, _Rehearsal, _StageSaved, ERPError):
                 raise
             except Exception as e:
@@ -1541,7 +1667,8 @@ class PlaywrightAdapter(Adapter):
             if not want or not {self._squeeze(w) for w in want} <= shown:
                 raise OrderNotFound(f"the colours of the order {want} are not all in the ERP's list {[t for _, t in have]}: a person decides")
             wanted = {self._squeeze(w) for w in want}
-            return [(i, t) for i, t in have if self._squeeze(t) not in wanted], rows
+            extra = [(i, t) for i, t in have if self._squeeze(t) not in wanted]
+            return sorted(extra + self._other_articles(ctx, have, rows)), rows
         extra, rows = self._until(all_there, step)
         for i, name in reversed(extra):                    # from the bottom, so the row numbers above stay right
             rows.nth(i).locator(step["remove"]).last.click()
@@ -1550,6 +1677,22 @@ class PlaywrightAdapter(Adapter):
             self._close_ok_boxes()
         if extra:
             self._say("Colours this order does not have were taken off the style form: " + ", ".join(t for _, t in extra))
+
+    def _other_articles(self, ctx, have, rows):
+        """The ERP lists several articles of one of the order's colours: the one with the order sheet's article number stays, the others
+        go. Unless exactly one row has that number, nothing is removed here and the colour check stops the order."""
+        numbers = {self._squeeze(c.get("name")): self._squeeze(c.get("article_no") or "") for c in ctx.get("colours") or []}
+        heads = [self._squeeze(t) for t in rows.first.locator("th,td").all_inner_texts()]
+        col = [i for i, h in enumerate(heads) if h in ("articalno", "articleno")]            # the ERP spells it "ArticalNo"
+        extra = []
+        for colour, number in numbers.items():
+            same = [(i, t) for i, t in have if self._squeeze(t) == colour]
+            if len(same) < 2 or not number or len(col) != 1:
+                continue
+            mine = [i for i, _ in same if self._squeeze(rows.nth(i).locator("td").nth(col[0]).inner_text()) == number]
+            if len(mine) == 1:
+                extra += [(i, t) for i, t in same if i != mine[0]]
+        return extra
 
     @staticmethod
     def _read(loc, attr):
@@ -1727,6 +1870,8 @@ class PlaywrightAdapter(Adapter):
     def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
         self._practice, self.odd_answers = bool(rehearsal), []
         self.last_said, self._saving, self._confirm, self.check_note = None, False, None, ""
+        self.done_steps = set()
+        self.learning = {} if not rehearsal and settings.load().get("self_fix", True) else None
         missing = self.missing_values(values)
         if missing:
             e = MissingValue("this order has no " + ", ".join(plain for _, plain in missing))
@@ -1770,13 +1915,16 @@ class PlaywrightAdapter(Adapter):
             raise
         except ERPError as e:
             shot = self._shot(tag, "error")
+            page = None if rehearsal or not isinstance(e, StructuralError) else self._evidence(ctx, st)      # before the page is left
             self._abandon() if not st["committed"] else None
             if isinstance(e, OrderNotFound) and st["committed"]:
                 kept = e.__dict__
                 e = StructuralError(str(e))                  # "nothing was saved" would be untrue: part of the order is already in the ERP
                 e.__dict__.update(kept)
+                e.order_data = True                          # not the page's fault: no self-repair
             e.screenshot = shot
             e.committed = st["committed"]
+            e.page = page
             raise e
         ref = st["vars"].get("order_ref") or st["vars"].get("erp_ref") or ctx.get("order_ref") or ctx.get("erp_ref")
         ctx["order_ref"] = ref or ctx.get("order_ref", "")
@@ -1796,6 +1944,23 @@ class PlaywrightAdapter(Adapter):
             msg += " (not read back, so not checked: " + ", ".join(unchecked[:12]) + ")"
         return EntryResult(ok=not mism, rehearsal=False, committed=True, erp_ref=ref, readback=readback, mismatches=mism,
                            screenshot=shot, message=msg, check=self.check_note)
+
+    def _evidence(self, ctx, st):
+        """The ERP page where entry stopped, for a self-repair (kept in memory). None = a sign-in page, or it cannot be read."""
+        try:
+            passwords = self.page.locator("input[type=password]")
+            if any(passwords.nth(i).is_visible() for i in range(passwords.count())):
+                return None
+            html = self.page.evaluate(EVIDENCE_JS)
+            secret = autologin._value("ERP_PASSWORD")
+            if secret:
+                html = html.replace(secret, "***")
+            values = {**ctx, **(ctx.get("lines") or [{}])[0], **st["vars"]}
+            return {"html": html, "screenshot": self.page.screenshot(type="jpeg", quality=60, mask=[passwords], timeout=8000),
+                    "values": {k: v for k, v in values.items() if isinstance(v, (str, int, float)) and k != "base_url" and "env" not in k}}
+        except Exception as e:
+            log.warning("the page could not be kept for a repair: %s", type(e).__name__)
+            return None
 
     def _abandon(self):
         """Leave a half-filled form without saving it."""

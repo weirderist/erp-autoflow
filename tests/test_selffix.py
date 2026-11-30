@@ -106,13 +106,17 @@ def edits(name, old, new):
     def claude(db, work, prompt):
         assert (work / selffix.REPORT).read_text(encoding="utf-8").startswith("# Where live entry stopped")
         assert not (work / ".env").exists() and not (work / "site").exists() and not (work / "data").exists()
+        assert (work / "PAGE.html").read_text(encoding="utf-8") == PAGE and (work / "PAGE.jpg").read_bytes() == b"jpg"
         f = work / name
         f.write_text(f.read_text(encoding="utf-8").replace(old, new, 1) if old else new, encoding="utf-8")
     return claude
 
 
 HARMLESS = edits(selffix.DRIVER, "def load_env():", "def load_env():                      # (a repair)")
-WANT = {"fid": 1, "sig": "shipment|x", "what": "Shipment stage: not found", "page": {"page_text": "x"}}
+PAGE = ("<html><head></head><body><button id=\"shipTab\">SHIPMENT INFO</button><button title=\"ShipAdd\">+</button>"
+        "<button title=\"ShipAdd\">+</button><div data-erp-hidden=\"1\"><button id=\"ghost\">x</button></div>"
+        "<script>document.body.innerHTML = ''</script></body></html>")
+WANT = {"fid": 1, "sig": "shipment|x", "what": "Shipment stage: not found", "page": {"html": PAGE, "screenshot": b"jpg"}}
 
 
 def db_of(root):
@@ -190,14 +194,144 @@ def test_the_changed_code_never_sees_the_erp_login_and_claude_gets_file_tools_on
     assert cmd[cmd.index("--permission-prompts") + 1] == "none" and "bypassPermissions" not in cmd
 
 
+# ------------------------------------------------------------------ the real page is the judge
+SHIP = {"do": "click", "selector": "#addship", "label": "the SHIPMENT INFO button"}
+
+
+def ship_cfg(*ways, selector="#addship"):
+    return {"a.json": {"entry": [{**SHIP, "selector": selector, "try": list(ways)}]}}
+
+
+@pytest.mark.parametrize("text, why", [
+    ("#shipTab", None),
+    ("button[title=ShipAdd]:visible", None),
+    ("#addship:visible", None),                                          # a name the program already used
+    ("#shipmentButton", "uses #shipmentButton"),
+    ("[title='Ship Menu']", "title=Ship Menu"),
+])
+def test_a_repair_may_not_invent_names_the_page_does_not_have(text, why):
+    if why:
+        with pytest.raises(selffix.Refused, match=why):
+            selffix.check_grounded(["#addship"], ["#addship", text], PAGE)
+    else:
+        selffix.check_grounded(["#addship"], ["#addship", text], PAGE)
+
+
+def test_the_saved_page_is_judged_without_its_scripts_and_hidden_things_do_not_count(root):
+    change_settings(entry={"browser_channel": ""})
+    assert selffix._on_page(PAGE, ["#shipTab", "button[title=ShipAdd]", "#ghost", "#nowhere", "text=SHIPMENT INFO", "###"]) == [1, 2, 0, 0, 1, 0]
+
+
+@pytest.mark.parametrize("way, why", [("#shipTab", None), ("button[title=ShipAdd]", "exactly one thing"), ("#ghost", "exactly one thing")])
+def test_a_changed_failing_step_must_find_exactly_one_thing_on_the_real_page(root, tmp_path, way, why):
+    change_settings(entry={"browser_channel": ""})
+    (tmp_path / "erpflow" / "erp").mkdir(parents=True)
+    (tmp_path / selffix.DRIVER).write_text("x = 1\n", encoding="utf-8")
+    want = {"page": {"html": PAGE, "step": SHIP, "values": {}}}
+    old, new = ship_cfg(), ship_cfg(selector=way)
+    if why:
+        with pytest.raises(selffix.Refused, match=why):
+            selffix.judge(want, tmp_path, tmp_path, old, new)
+    else:
+        selffix.judge(want, tmp_path, tmp_path, old, new)
+
+
+def test_without_the_page_nothing_is_repaired(root, pc):
+    with pytest.raises(selffix.Refused, match="no copy of the ERP page"):
+        selffix.run(db_of(root), {**WANT, "page": None}, root=pc, claude=lambda *a: pytest.fail("never asked"))
+
+
+def test_an_undone_repair_brings_back_what_was_there_before(root, pc):
+    db = db_of(root)
+    selffix.run(db, WANT, root=pc, claude=HARMLESS, tests=lambda *a: None)
+    first = (pc / selffix.DRIVER).read_text(encoding="utf-8")
+    again = edits(selffix.DRIVER, "def render(", "def render(")
+
+    def second(db_, work, prompt):
+        f = work / selffix.DRIVER
+        f.write_text(f.read_text(encoding="utf-8").replace("def render(s, ctx, allow_missing=False):",
+                                                           "def render(s, ctx, allow_missing=False):      # (second)"), encoding="utf-8")
+    selffix.run(db, {**WANT, "sig": "other"}, root=pc, claude=second, tests=lambda *a: None)
+    assert "(second)" in (pc / selffix.DRIVER).read_text(encoding="utf-8")
+    selffix.undo(pc)
+    assert (pc / selffix.DRIVER).read_text(encoding="utf-8") == first and selffix.only_repair(pc)
+    selffix.undo(pc)
+    assert changed(pc) == []
+
+
 # ------------------------------------------------------------------ in the batch
+def paged(name="Edit"):
+    e = step_error(name)
+    e.page = {"html": PAGE}
+    e.step_key = ["shipment", "click", f"the {name} button"]
+    return e
+
+
+def on_trial(root, monkeypatch, then, done=()):
+    """A repaired program starts again and types the order; `then` is what the ERP does."""
+    from erpflow import engine
+    eng = stuck_twice(root)
+    monkeypatch.setattr(engine.threading, "Timer", lambda s, f: type("T", (), {"start": lambda self: f()})())
+    eng.fix_runner = lambda db, want, hold: hold() or "1 file"
+    finish(eng)
+    selffix.folder().mkdir(parents=True, exist_ok=True)
+    selffix.patch_file().write_text("a repair", encoding="utf-8")
+    again = Engine(eng.db)
+    again.undone, again.restarts = [], []
+    again.undo_repair = lambda: again.undone.append(1)
+    again.restart = lambda: again.restarts.append(1)
+    ad = Scripted(then)
+    ad.done_steps = set(done)
+    run(again, ad, turns=1)
+    return again
+
+
+def test_a_repair_stays_when_the_order_goes_in(root, monkeypatch):
+    eng = on_trial(root, monkeypatch, "ok")
+    assert the_file(eng)["status"] == "entered" and eng.undone == [] and not eng.db.kv_get("fix_trial")
+
+
+def test_a_repair_stays_when_the_failed_step_is_now_carried_out(root, monkeypatch):
+    eng = on_trial(root, monkeypatch, (paged("Next"), None), done=[("shipment", "click", "the Edit button")])
+    assert eng.undone == [] and eng.restarts == []
+
+
+def test_a_repair_that_still_stops_at_the_same_step_is_removed(root, monkeypatch):
+    eng = on_trial(root, monkeypatch, (paged(), None))
+    assert eng.undone == [1] and eng.restarts == [1] and eng.updating and not eng.db.kv_get("fix_wanted")
+    last = Engine(eng.db)
+    assert not last.db.kv_get("fix_resume") and not last.db.kv_get("fix_trial")
+
+
+def test_an_order_whose_value_the_erp_does_not_offer_never_asks_for_a_repair(root):
+    eng = autonomous(root, files=(("a1.pdf", "acme", 1, 4, False),))
+    change_settings(self_fix=True)
+    first, second = paged(), paged()
+    first.order_data = second.order_data = True
+    ad = Scripted((first, None), (second, None))
+    run(eng, ad, turns=4)
+    later_is_now(eng)
+    run(eng, ad, turns=1)
+    assert not eng.db.kv_get("fix_wanted")
+
+
+def test_a_stop_without_the_page_never_asks_for_a_repair(root):
+    eng = autonomous(root, files=(("a1.pdf", "acme", 1, 4, False),))
+    change_settings(self_fix=True)
+    ad = Scripted((step_error(), None), (step_error(), None))
+    run(eng, ad, turns=4)
+    later_is_now(eng)
+    run(eng, ad, turns=1)
+    assert not eng.db.kv_get("fix_wanted")
+
+
 def stuck_twice(root):
     """One order stops at the same page step twice; self-repair is on (the shipped default)."""
     eng = autonomous(root, files=(("a1.pdf", "acme", 1, 4, False),))
     change_settings(self_fix=True)
     eng.restarts = []
     eng.restart = lambda: eng.restarts.append(1)
-    ad = Scripted((step_error(), None), (step_error(), None))
+    ad = Scripted((paged(), None), (paged(), None))
     run(eng, ad, turns=4)
     later_is_now(eng)
     run(eng, ad, turns=1)
@@ -252,7 +386,7 @@ def test_other_orders_go_on_while_a_repair_is_being_made(root):
     import threading
     eng = autonomous(root)
     change_settings(self_fix=True)
-    ad = Scripted((step_error("A"), "style"), "ok", "ok", "ok", (step_error("B"), None))
+    ad = Scripted((paged("A"), "style"), "ok", "ok", "ok", (paged("B"), None))
     run(eng, ad, turns=5)
     later_is_now(eng)
     run(eng, ad, turns=1)
@@ -274,3 +408,166 @@ def test_an_order_the_erp_refused_never_starts_a_repair(root):
     change_settings(self_fix=True)
     run(eng, Scripted((popup(), None)), turns=2)
     assert not eng.db.kv_get("fix_wanted")
+
+
+def test_the_kept_page_has_no_hidden_or_password_values_and_judges_like_the_live_one(root):
+    from playwright.sync_api import sync_playwright
+
+    from erpflow.erp.dsl import PlaywrightAdapter
+    change_settings(entry={"browser_channel": ""})
+    a = PlaywrightAdapter()
+    live = ("<style>.off{display:none}</style><input type=hidden name=token value=TOKEN123><div class=off><button id=ghost>x</button></div>"
+            "<button id=shipTab>SHIPMENT INFO</button><input id=qty><div class=off><input type=password value=PASS123></div><script>1</script>")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        a.page = browser.new_page()
+        a.page.set_content(live)
+        a.page.fill("#qty", "40")
+        kept = a._evidence({"order_ref": "ERP-1", "base_url": "http://erp.example.org", "lines": [{"style_code": "ST100"}]}, {"vars": {}})
+        assert "data-erp" not in a.page.content()                                  # the live page is left as it was
+        a.page.set_content("<input type=password>")
+        assert a._evidence({}, {"vars": {}}) is None                               # a sign-in page is never kept
+        browser.close()
+    assert "TOKEN123" not in kept["html"] and "PASS123" not in kept["html"] and "<script" not in kept["html"]
+    assert 'data-erp-value="40"' in kept["html"] and kept["values"] == {"order_ref": "ERP-1", "style_code": "ST100"}
+    assert selffix._on_page(kept["html"], ["#ghost", "#shipTab"]) == [0, 1]
+
+
+# ------------------------------------------------------------------ repairs of this PC's own step settings
+FAILED_STEP = {"do": "click", "label": "the SHIPMENT INFO button", "selector": "#addship"}
+
+
+def match(label, do="click", **more):
+    return {"stage": "shipment", "match": {"do": do, "label": label}, **more}
+
+
+TO_THE_TAB = match("the SHIPMENT INFO button", set={"selector": "#shipTab"})
+
+
+def says(*changes, also=None):
+    def claude(db, work, prompt):
+        assert "changes" in json.loads((work / selffix.REPAIR).read_text(encoding="utf-8"))
+        (work / selffix.REPAIR).write_text(json.dumps({"changes": list(changes)}), encoding="utf-8")
+        if also:
+            also(db, work, prompt)
+    return claude
+
+
+@pytest.fixture
+def real_steps(root):
+    from erpflow.erp.dsl import repairs_file
+    cfg = next(f.read_text(encoding="utf-8") for f in sorted((CODE / "config" / "examples").glob("*.json"))
+               if "#btnPivotRate" in f.read_text(encoding="utf-8"))
+    (paths.CONFIG / "erp_adapter.json").write_text(cfg, encoding="utf-8")
+    change_settings(entry={"browser_channel": ""})
+    return repairs_file()
+
+
+def step_repair(root, pc, claude):
+    want = {**WANT, "page": {**WANT["page"], "step": FAILED_STEP}}
+    return selffix.run(db_of(root), want, root=pc, claude=claude, tests=lambda *a: pytest.fail("settings need no test run"))
+
+
+def shipment_info_selector():
+    from erpflow.erp.dsl import PlaywrightAdapter, _walk_steps
+    a = PlaywrightAdapter()
+    return {s["selector"] for s in _walk_steps(a.cfg["entry"]) if s.get("label") == "the SHIPMENT INFO button"}
+
+
+def test_a_step_repair_is_data_on_this_pc_quick_to_apply_kept_over_updates_and_removable(root, pc, real_steps):
+    assert shipment_info_selector() == {"#addship"}
+    said = step_repair(root, pc, says(TO_THE_TAB))
+    assert "1 change" in said and selffix.installed() and selffix.last_kind() == "steps"
+    assert changed(pc) == [] and real_steps.exists() and shipment_info_selector() == {"#shipTab"}
+    assert "#addship" in (paths.CONFIG / "erp_adapter.json").read_text(encoding="utf-8")      # the step file itself is untouched
+    assert selffix.revert(pc) is None and real_steps.exists()                                 # an update takes only code repairs out
+    selffix.undo(pc)
+    assert not real_steps.exists() and not selffix.installed() and shipment_info_selector() == {"#addship"}
+
+
+@pytest.mark.parametrize("change, why", [
+    (match("SAVE", set={"selector": "#shipTab"}), "a Save step"),
+    (match("Quantity", "fill", set={"value": "{order_qty}"}), "may set only"),
+    (match("Quantity", "fill", set={"if_hidden": "body"}), "what is typed"),
+    (match("the SHIPMENT INFO button", set={"optional": True}), "may set only"),
+    (match("the SHIPMENT INFO button", set={"selector": "#madeUp"}), "which the ERP page does not have"),
+    (match("the SHIPMENT INFO button", set={"selector": "button[title=ShipAdd]"}), "exactly one thing"),
+    (match("the SHIPMENT INFO button", insert={"do": "click", "selector": "#btnAdd"}), "looks like Save"),
+    (match("the SHIPMENT INFO button", insert={"do": "fill", "selector": "#shipTab"}), "may be inserted"),
+    (match("the SHIPMENT INFO button", insert={"do": "click", "selector": "#shipTab", "commit": True}), "may be inserted"),
+    (match("no such step", set={"selector": "#shipTab"}), "matches no step"),
+    ({"stage": "shipment", "match": {"do": "click"}, "set": {"selector": "#shipTab"}}, "which step"),
+])
+def test_a_step_repair_that_touches_saving_typing_or_invents_things_is_refused(root, pc, real_steps, change, why):
+    with pytest.raises(selffix.Refused, match=why):
+        step_repair(root, pc, says(change))
+    assert not real_steps.exists() and not selffix.installed()
+
+
+@pytest.mark.parametrize("box, why", [("#qty", "into the box of Quantity"), ("#other", None)])
+def test_a_repair_may_not_move_a_value_into_another_values_box(root, box, why):
+    change_settings(entry={"browser_channel": ""})
+    page = "<html><head></head><body><input id=qty><input id=allow><input id=other></body></html>"
+
+    def fill(label, sel, value):
+        return {"do": "fill", "label": label, "selector": sel, "value": value}
+    old = {"entry": [fill("Quantity", "#qty", "{qty}"), fill("Allowance", "#allow", "{allowance}")]}
+    new = {"entry": [old["entry"][0], fill("Allowance", box, "{allowance}")]}
+    if why:
+        with pytest.raises(selffix.Refused, match=why):
+            selffix.check_boxes({"page": {"html": page}}, old, new)
+    else:
+        selffix.check_boxes({"page": {"html": page}}, old, new)
+
+
+def test_a_repair_changes_either_the_program_or_the_settings(root, pc, real_steps):
+    with pytest.raises(selffix.Refused, match="both"):
+        step_repair(root, pc, says(TO_THE_TAB, also=HARMLESS))
+    assert changed(pc) == [] and not real_steps.exists()
+
+
+def test_a_damaged_repairs_file_is_ignored_and_a_repair_for_a_gone_step_does_nothing(root, real_steps):
+    real_steps.parent.mkdir(parents=True, exist_ok=True)
+    real_steps.write_text("{broken", encoding="utf-8")
+    assert shipment_info_selector() == {"#addship"}
+    real_steps.write_text(json.dumps({"changes": [match("a step an update removed", set={"selector": "#x"})]}), encoding="utf-8")
+    assert shipment_info_selector() == {"#addship"}
+
+
+def test_a_running_adapter_reads_a_step_repair_without_a_restart(root, real_steps):
+    from erpflow.erp.dsl import PlaywrightAdapter, _walk_steps
+    a = PlaywrightAdapter()
+    real_steps.parent.mkdir(parents=True, exist_ok=True)
+    real_steps.write_text(json.dumps({"changes": [TO_THE_TAB]}), encoding="utf-8")
+    a.reload()
+    assert "#shipTab" in [s.get("selector") for s in _walk_steps(a.cfg["entry"])]
+    assert "#shipTab" not in json.dumps(a.source)                                    # never written back into the step file
+
+
+def settings_fix(db, want, hold):
+    hold()
+    selffix.folder().mkdir(parents=True, exist_ok=True)
+    selffix.record().write_text(json.dumps({"kind": "steps", "before": None}), encoding="utf-8")
+    return "step settings: 1 change(s)"
+
+
+def test_after_a_step_repair_the_order_is_tried_at_once_and_a_failing_repair_is_removed_without_a_restart(root):
+    eng = stuck_twice(root)
+    eng.fix_runner = settings_fix
+    finish(eng)
+    assert eng.restarts == [] and not eng.updating and eng.reload_steps
+    assert the_file(eng)["status"] == "ready" and eng.run_state() == "running"
+    undone, ad = [], Scripted((paged(), None))
+    eng.adapter = None                      # the real one reads the steps again; this stand-in is swapped
+    eng.undo_repair = lambda: undone.append(1)
+    run(eng, ad, turns=1)
+    assert undone == [1] and eng.restarts == [] and not eng.updating and eng.reload_steps and not eng.db.kv_get("fix_trial")
+
+
+def test_pages_are_kept_from_an_order_that_went_in(root):
+    eng = autonomous(root, files=(("a1.pdf", "acme", 1, 4, False),))
+    kept = []
+    ad = Scripted("ok")
+    ad.keep_learned = lambda: kept.append(1)
+    run(eng, ad, turns=1)
+    assert kept == [1]
