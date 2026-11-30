@@ -240,3 +240,25 @@ def test_an_entry_that_keeps_failing_before_save_stops_after_three_tries(root):
         eng.enter_next()
     assert the_file(eng)["status"] == "failed"                                      # three tries in all, then a person
     assert eng.db.one("SELECT COUNT(*) n FROM entries")["n"] == 3
+
+
+def test_after_a_stop_a_persons_approval_saves_without_asking_again(root):
+    bad = {**GOOD, "ok": False, "problems": ["a box the ERP fills differs"]}
+    eng, erp, asked = checking(root, [bad])
+    eng.enter_next()
+    assert "without asking Claude again" in the_file(eng)["reason"] and erp.saves == []
+    assert eng.review_file(the_file(eng)["id"], "approve", override=True) == []
+    eng.batch_resume()
+    eng.enter_next()
+    eng.enter_next()
+    assert statuses(eng) == ["entered", "entered"] and len(asked) == 1 and firstcheck.passed(eng.db, one_format())
+
+
+def test_claude_is_told_which_boxes_the_program_filled_and_to_judge_only_those(root):
+    import make_samples as ms
+    from erpflow import pdfread
+    ms.build(paths.INBOX, [("a1.pdf", "acme", 1, 3, False)])
+    prompt = firstcheck.prompt_for(pdfread.read_pdf(paths.INBOX / "a1.pdf"), {"header": {}, "lines": []},
+                                   {"stage": "style", "form": "Rate = 6.34", "filled": ["Style = ST1", "Season = 155"]}, [])
+    assert "(judge only these)\n- Style = ST1\n- Season = 155" in prompt
+    assert "NOT in the list is never a reason to stop" in firstcheck.SYSTEM

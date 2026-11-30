@@ -1037,7 +1037,8 @@ class PlaywrightAdapter(Adapter):
                 if do == "click":
                     self._can_press(step, ctx, st)
                 if self.before_save:                             # first order of a format: it must be approved before this click
-                    self.before_save({"stage": st.get("stage"), "line": st.get("line_no"), "form": self._form_text()})
+                    self.before_save({"stage": st.get("stage"), "line": st.get("line_no"), "form": self._form_text(),
+                                      "filled": list(st.get("filled", []))})
                 n0, stage = st.get("line_no") or 0, st.get("stage")
                 if stage:
                     st.setdefault("pressed", set()).add((n0, stage))
@@ -1053,6 +1054,14 @@ class PlaywrightAdapter(Adapter):
                         st.setdefault("intents", set()).add(n0)
                 st["committed"] = True
                 self._saving = True
+            if check_commit and do in ("fill", "type", "select", "select2", "check", "fill_grid"):     # what the program itself enters
+                what = step.get("label") or step.get("selector") or step.get("table")
+                value = render(step.get("value", ""), ctx, allow_missing=True)
+                if do == "fill_grid":
+                    key = "rates" if step.get("values") == "rates" else "sizes"
+                    value = {c.get("name"): c.get(key) for c in ctx.get("colours") or []} or ctx.get(key) or ctx.get("rate")
+                    what = f"{key} grid"
+                st.setdefault("filled", []).append(f"{what} = {value}")
             try:
                 if do == "for_each":
                     over = step["over"]
@@ -1087,6 +1096,7 @@ class PlaywrightAdapter(Adapter):
                         raise Stopped(f"emergency stop: stage {step['name']!r} of line {key[0]} was not started; what is saved so far stays in the ERP")
                     saves = sum(1 for s in _walk_steps(step["steps"]) if s.get("commit"))
                     st["stage"], st["left"], st["verify"], st["stage_step"] = step["name"], saves, step.get("verify"), step
+                    st["filled"] = []
                     seen = False
                     try:
                         self._steps(step["steps"], ctx, st, check_commit)

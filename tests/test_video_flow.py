@@ -295,3 +295,19 @@ def test_claude_may_say_which_of_several_matching_boxes_is_meant(root):
         a._steps([step], {}, dict(state))
         assert (a.page.input_value("#one"), a.page.input_value("#two")) == ("", "7")
         b.close()
+
+
+def test_before_each_save_the_check_gets_exactly_what_the_program_filled(world):
+    eng, erp = world
+    cfg = json.loads((paths.CONFIG / "settings.json").read_text())
+    cfg["first_entry_check"] = True
+    (paths.CONFIG / "settings.json").write_text(json.dumps(cfg))
+    settings._cache.update(mtime=None, value=None, root=None)
+    seen = []
+    eng.check_ready = lambda: None
+    eng.checker = lambda db, system, prompt, schema: seen.append(prompt) or {"ok": True, "problems": []}
+    f = go(eng)
+    assert f["status"] == "entered", f["reason"]
+    filled = [p.split("(judge only these)")[1].split("ERP STEP ABOUT TO BE SAVED")[0] for p in seen]
+    assert len(filled) == 3 and "#txtQty" in filled[0] and "ST100" in filled[1] and "grid" not in filled[1]
+    assert "sizes grid" in filled[2] and "rates grid" in filled[2] and "4.5" in filled[2]

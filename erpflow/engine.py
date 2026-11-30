@@ -1142,6 +1142,7 @@ class Engine:
                 raise ValueError("this file is not waiting for review")
             if action == "skip":
                 self.db.set_file(fid, "skipped", reason="skipped by a person")
+                self.db.kv_set("stopped_in_a_row", [x for x in self.db.kv_get("stopped_in_a_row") or [] if x != fid])
                 if f["cluster_id"]:
                     self._next_by_hand(f["cluster_id"])
                 return []
@@ -1171,6 +1172,8 @@ class Engine:
             self.db.kv_set(f"autos:{fid}", None)
             self.db.kv_set(f"lookups:{fid}", None)
             self.db.kv_set(f"wait_until:{fid}", None)
+            if self.db.kv_get(f"check_stopped:{fid}"):
+                self.db.kv_set(f"person_checked:{fid}", self.db.kv_get(f"check_stopped:{fid}"))
             self._reopen_batch(f["batch_id"])
             if fid in self._hold_ids():
                 self._hold_set(self._hold_ids() - {fid})             # a person has checked this order against the ERP
@@ -1775,6 +1778,7 @@ class Engine:
         rep = e.report
         how = str(rep.get("instructions") or "")[:700]
         firstcheck.note(self.db, first["key"], "problems found", f"{e} How to enter it: {how}")
+        self.db.kv_set(f"check_stopped:{fid}", first["key"])          # a person's Approve now means: I have looked, save it
         fixed = []
         try:
             doc = self._load(row)
@@ -1791,7 +1795,8 @@ class Engine:
             self.db.event("warn", "Claude's corrections could not be used: " + traceback.format_exc()[-300:], fid)
         self.db.set_file(fid, "needs_review", reason=saved + f"{e}. How to enter it properly: {how} "
                          + (f"Already corrected on this form: {'; '.join(fixed)[:300]}. " if fixed else "")
-                         + "Check the values, then press Approve (Claude checks again), or enter it in the ERP and press Skip this file.")
+                         + "If you have checked it and it is right, press Approve: it is then saved without asking Claude again. Otherwise "
+                         "correct the values first, or enter it in the ERP and press Skip this file.")
         self._order_stopped(fid, f"{row['name']}: Claude stopped the first order of this format. See Needs you.")
         return True
 
@@ -1864,10 +1869,12 @@ class Engine:
             elif self._autonomous() and (hiccup or self._line_state(fid)):
                 self._order_stopped(fid, f"{row['name']}: {problem[:200]}")
             return True
-        first = None
+        first = person = None
         if not rehearsal and getattr(self.adapter, "supports_check", False) and settings.load().get("first_entry_check", True):
             k = firstcheck.key(row["format_id"], row["cluster_id"], values["header"])
-            if not firstcheck.passed(self.db, k):
+            if self.db.kv_get(f"person_checked:{fid}") == k:           # stopped by the check, then approved by a person
+                person = k
+            elif not firstcheck.passed(self.db, k):
                 why = self.check_ready()
                 if why and self._autonomous() and self._claude_busy_until():
                     self._later(fid, max(self._claude_busy_until() - time.time(), 60),
@@ -2055,6 +2062,8 @@ class Engine:
         elif res.ok:
             self.db.insert("entries", **{**rec, "ok": 1})
             self.db.set_file(fid, "entered", reason=f"ERP reference {res.erp_ref}" if res.erp_ref else None)
+            if person:
+                firstcheck.note(self.db, person, "passed", "the first order was checked and approved by a person")
             if first and first["checked"]:
                 firstcheck.note(self.db, first["key"], "passed")
                 self.db.event("info", "this format is noted as checked: its next orders are entered without the check", fid)

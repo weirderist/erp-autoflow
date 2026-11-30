@@ -1,3 +1,6 @@
+## 0.8.3
+- The first-order check judges only the boxes the program fills before that Save (not the ERP's own rate, exchange rate, date, article number or ticks). If it still stops, your Approve saves the order without asking again.
+
 ## 0.8.2
 - First real shipment: a switched-off box with the same hint text (Quantity) is no longer chosen, and when several boxes match, Claude's suggestion is used.
 

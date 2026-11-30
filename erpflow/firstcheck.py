@@ -13,10 +13,13 @@ import time
 
 from . import mask, readers
 
-SYSTEM = ("You check one purchase order that a program is about to SAVE in an ERP. You get the PDF text, the values the program is entering "
-          "and what the ERP form shows now. Say ok=true only if every value on the form agrees with the PDF and sits in the right box "
-          "(buyer, order number, style, colours, sizes, quantities, prices, dates, units). A box this step does not fill is not a problem. "
-          "If anything differs or you cannot tell, ok=false, list the problems, and write short plain instructions for a person who is not "
+SYSTEM = ("You check one purchase order that a program is about to SAVE in an ERP. You get the PDF text, the values the program is entering, "
+          "the list of boxes the program filled before THIS Save, and what the ERP form shows now. Judge ONLY the boxes in that list: say "
+          "ok=true when each of them agrees with the PDF and with the values being entered and sits in the right box. The order is saved "
+          "in several steps, and the ERP fills many boxes itself from its own master data (for example its rate, exchange rate, entry date, "
+          "article number, repeat tick, colour list). A box that is NOT in the list is never a reason to stop, whether it is empty, "
+          "different from the PDF or unticked; sizes, quantities and rates are entered in a later step unless the list holds them. Only for "
+          "a listed box that is wrong, or that you cannot tell: ok=false, list the problems, and write short plain instructions for a person who is not "
           "technical on how to enter it properly. Set pdf_reading_wrong=true when the program misread the PDF; then give corrections "
           "using only values printed on the PDF (dates as YYYY-MM-DD).")
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["ok", "problems", "instructions", "pdf_reading_wrong", "corrections"],
@@ -57,6 +60,7 @@ def prompt_for(doc, values, snapshot, notes):
     shown = {"header": values.get("header", {}), "lines": [{k: v for k, v in L.items() if not k.startswith("_")} for L in values.get("lines", [])[:25]]}
     text = ("PDF TEXT\n" + pages[:9000]
             + "\n\nVALUES BEING ENTERED\n" + json.dumps(shown, ensure_ascii=False, default=str)[:5000]
+            + "\n\nBOXES THE PROGRAM FILLED BEFORE THIS SAVE (judge only these)\n- " + "\n- ".join(snapshot.get("filled") or ["(not known)"])[:3000]
             + f"\n\nERP STEP ABOUT TO BE SAVED: {snapshot.get('stage') or 'the order'}"
             + (f" (line {snapshot['line']})" if snapshot.get("line") else "")
             + "\n\nWHAT THE ERP FORM SHOWS NOW\n" + str(snapshot.get("form", ""))[:7000]
