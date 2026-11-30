@@ -90,8 +90,14 @@ async function quitProgram() {
   if (!confirm("Quit the program?\n\nThe ERP window closes and the program stops. Orders already entered stay in the ERP. Start it again from the desktop shortcut.")) return;
   try { await api("quit", "POST"); goodbye("The program has stopped. You can close this window."); } catch (e) { fail(e); }
 }
+async function openDevClaude() {
+  if (!confirm("Open Dev Claude?\n\nClaude Code opens in a black window, on this PC's Claude login, to work on this program and the ERP with you. " +
+    "It asks before it acts and before every Save. Order details it reads go to Claude. Self-repair is switched off.")) return;
+  try { await api("dev-claude", "POST"); } catch (e) { return fail(e); }
+  alert("Dev Claude is opening. Put the order PDFs in the folder data\\dev_orders, then answer it in the black window.");
+}
 const programCard = () => h("div", { class: "card" }, h("div", { class: "card-h" }, h("div", { class: "card-t" }, "Program"),
-    h("div", { class: "btnrow" }, h("button", { onclick: restartProgram }, "Restart program"), h("button", { class: "danger", onclick: quitProgram }, "Quit program"))),
+    h("div", { class: "btnrow" }, h("button", { onclick: openDevClaude }, "Open Dev Claude"), h("button", { onclick: restartProgram }, "Restart program"), h("button", { class: "danger", onclick: quitProgram }, "Quit program"))),
   h("p", { class: "note" }, h("b", {}, "Restart"), " stops the program and starts it again with the newest version (use it if something looks stuck). ",
     h("b", {}, "Quit"), " closes the ERP window and stops the program completely. Both are refused while a batch is running: press Pause first."));
 

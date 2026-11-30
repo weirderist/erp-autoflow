@@ -217,6 +217,19 @@ def create_app(engine=None, start_threads=True):
         subprocess.Popen(["cmd.exe", "/c", str(bat)], cwd=str(paths.CODE_ROOT), creationflags=0x00000010)   # new console: start.bat's window
         return {"ok": True, "restarting": True}
 
+    @app.post("/api/dev-claude")
+    def dev_claude():
+        """Opens Claude Code as the developer, in its own window, on this PC's own login (docs/DEV_CLAUDE.md). It asks before it acts."""
+        import os, subprocess
+        bat = paths.CODE_ROOT / "dev_claude.bat"
+        if os.name != "nt" or not bat.exists():
+            raise HTTPException(400, "Dev Claude works only on the Windows PC")
+        _refuse_if_busy("open Dev Claude")
+        settings.save_local({"self_fix": False})                      # never two repairers on the same files
+        subprocess.Popen(["cmd.exe", "/c", str(bat)], cwd=str(paths.CODE_ROOT), creationflags=0x00000010)     # its own window
+        db.event("warn", "Dev Claude was opened; self-repair is switched off")
+        return {"ok": True}
+
     @app.post("/api/quit")
     def quit_program():
         """The Quit button, and restart.bat: closes the ERP window and the program. Never while orders are being entered."""

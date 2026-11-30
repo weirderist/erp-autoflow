@@ -108,3 +108,28 @@ def test_after_an_update_the_window_loads_the_new_screen_files(root):
             pages.append(c.get("/").text)
             assert c.get(f"/static/app.js?v={int(boot * 1000)}").status_code == 200
     assert "/static/app.js?v=1000" in pages[0] and "/static/app.js?v=2000" in pages[1] and "/static/theme.css?v=2000" in pages[1]
+
+
+def test_dev_claude_opens_in_its_own_window_with_self_repair_off_and_never_during_a_batch(root, monkeypatch):
+    import os
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from erpflow import paths, settings
+    from erpflow.server import create_app
+    from test_engine import StubClaude, make_engine
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: calls.append((a, k)))
+    monkeypatch.setattr(os, "name", "nt")
+    eng = make_engine(root, StubClaude())
+    with TestClient(create_app(eng, start_threads=False)) as c:
+        monkeypatch.setattr(eng, "run_state", lambda: "running")
+        assert c.post("/api/dev-claude").status_code == 400 and not calls
+        monkeypatch.setattr(eng, "run_state", lambda: "idle")
+        assert c.post("/api/dev-claude").status_code == 200
+    assert calls[0][0][0][2].endswith("dev_claude.bat") and calls[0][1]["creationflags"] == 0x10
+    assert settings.load()["self_fix"] is False
+    bat = (paths.CODE_ROOT / "dev_claude.bat").read_text()
+    assert "dangerously" not in bat and "bypass" not in bat and "Read(./.env)" in bat
+    assert {"set ERP_PASSWORD=", "set ERP_USER="} <= set(bat.splitlines())          # the ERP login never reaches that window

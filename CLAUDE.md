@@ -41,6 +41,11 @@ they drop PDFs in `inbox/`, press Start/Pause/Resume in the local GUI, and watch
 - Real buyer PDF files and `data/` are never committed and never leave the PC, with two exceptions: the first-entry check sends the TEXT and values of one order to Claude, and stuck handling sends a picture and the text of the ERP page where entry stopped (not written to disk). `site/` (adapter, field list, formats, notes) is never committed either: formats name buyers.
 - Do not run Claude on real documents just to test; each call spends the user's Pro allowance. Use the stub/fake in tests.
 
+## Dev Claude
+Settings > Open Dev Claude (`dev_claude.bat`, owner's decision 2026-11-30): an interactive session on the office PC that works by
+`docs/DEV_CLAUDE.md`. There, and only there, Claude may drive the real ERP, with the person's yes before every Save and the person signing in.
+Never add permission-skipping flags to the launcher.
+
 ## Layout
 `erpflow/` code: `pdfread` (pdfplumber + Tesseract) -> `fingerprint` (format match / clustering) -> `extract` (recipe applied locally) -> `validate` -> `engine` (queue, 2 threads: prep + entry) -> `erp/` adapters (`mock`, `dsl` = Playwright driven by `config/erp_adapter.json`).
 `claude_cli.py` wraps `claude -p`; `server.py` + `webui/` = GUI; `mock_erp.py` + `mock_erp/` = practice ERP page.

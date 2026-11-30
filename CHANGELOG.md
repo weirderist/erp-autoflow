@@ -1,3 +1,6 @@
+## 0.11.0
+- Settings > Open Dev Claude: Claude Code opens on this PC as the developer. Put order PDFs in data/dev_orders; it enters the first with you (your yes before every Save), writes what it learns into the program and fixes it. Self-repair is switched off.
+
 ## 0.10.0
 - When the ERP lists two articles of one colour and the order sheet has one article number, the other article is taken off the style form. Without a matching number it still goes to Needs you.
 - A repair may not move a value into the box of another value.
