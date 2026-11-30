@@ -85,6 +85,10 @@ OUTLINE_JS = r"""() => [...document.querySelectorAll('input,select,textarea,butt
     placeholder: e.getAttribute('placeholder'), cls: String(e.className || '').slice(0, 60), enabled: !e.disabled, visible: seen};
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== '' && v !== null));
 }).sort((a, b) => b.visible - a.visible).slice(0, 150)"""
+ON_SCREEN_JS = r"""e => { const r = e.getBoundingClientRect(); if (!r.width || !r.height || r.bottom <= 0 || r.right <= 0) return false;
+  for (let n = e; n; n = n.parentElement) { const s = getComputedStyle(n);
+    if (s.visibility === 'hidden' || s.display === 'none' || Number(s.opacity) < 0.05) return false; }
+  return true; }"""
 FACTS_JS = r"""e => ({id: e.id || '', title: e.title || '', type: (e.getAttribute('type') || '').toLowerCase(),
   text: (['INPUT'].includes(e.tagName) ? (['button', 'submit'].includes((e.type || '').toLowerCase()) ? e.value : '') : e.innerText || '').trim().slice(0, 80)})"""
 
@@ -679,9 +683,8 @@ class PlaywrightAdapter(Adapter):
                  for sec in ("open_new", "open_existing", "entry", "find_order") for s in _walk_steps(self.cfg.get(sec)) if s.get("do") == "popup"}
         for label, ok in boxes | {("#AlertlabelFL", "#btnOkR")}:
             try:
-                loc = self.page.locator(label).first
-                if loc.is_visible():
-                    return " ".join(loc.inner_text().split()), ok
+                if self._showing(label):
+                    return " ".join(self.page.locator(label).first.inner_text(timeout=1000).split()), ok
             except Exception:
                 continue
         return None
@@ -740,7 +743,7 @@ class PlaywrightAdapter(Adapter):
         if self._stops(box[0]):
             raise self._unknown_message(box[0])
         self._saved_confirmed()
-        self.page.locator(box[1]).first.click()
+        self._press_ok(box[1])
         self.page.wait_for_timeout(400)
 
     def _where(self, step, st):
@@ -861,7 +864,7 @@ class PlaywrightAdapter(Adapter):
                 return False
             if box:
                 self._heard(box[0])
-                self.page.locator(box[1]).first.click()
+                self._press_ok(box[1])
                 self.page.wait_for_timeout(400)
             self._dialog = None
             if pressed and (action != "retry_step" or step.get("do") == "stage"):
@@ -1225,7 +1228,7 @@ class PlaywrightAdapter(Adapter):
                     self._heard(box[0])
                 if (box and not self._stops(box[0]) and not step.get("commit") and step.get("_again", 0) < 3
                         and do in ("click", "fill", "type", "select", "check", "wait", "select2")):    # it popped up DURING the step: a click that timed out never reached the page
-                    self.page.locator(box[1]).first.click()
+                    self._press_ok(box[1])
                     self._steps([{**step, "_again": step.get("_again", 0) + 1}], ctx, st, check_commit)     # never a Save
                     return
                 if box:
@@ -1357,12 +1360,10 @@ class PlaywrightAdapter(Adapter):
         label = step.get("label_selector", "#AlertlabelFL")
         ok = step.get("ok_selector", "#btnOkR")
         saving = self._saving
-        try:
-            self.page.locator(label).first.wait_for(
-                state="visible", timeout=step.get("timeout_ms", 4000 if saving else 6000 if not step.get("optional") else 1500))
-        except Exception as e:
-            if _closed(e):
-                raise BrowserClosed("the ERP window was closed")
+        end = time.monotonic() + step.get("timeout_ms", 4000 if saving else 6000 if not step.get("optional") else 1500) / 1000
+        while not self._showing(label) and time.monotonic() < end:
+            self.page.wait_for_timeout(200)
+        if not self._showing(label):
             if step.get("optional") or saving:               # no message after a Save is never an error: some Saves just close the form
                 return
             raise StructuralError("the ERP showed no message after the step, but one was expected")
@@ -1375,8 +1376,33 @@ class PlaywrightAdapter(Adapter):
         if expected and not saving and not any(a in text.casefold() for a in expected):
             self.odd_answers = getattr(self, "odd_answers", []) + [text[:200]]      # kept in the result, so a person can see it
         self._saved_confirmed()                           # right after a Save this is the ERP saying "done"
-        self.page.locator(ok).first.click()               # anything else: OK, and the order goes on
-        self.page.locator(label).first.wait_for(state="hidden", timeout=4000)
+        self._press_ok(ok)                                # anything else: OK, and the order goes on
+
+    def _showing(self, selector):
+        """Really on the screen. This ERP keeps its message box in the page after closing it (slid off the top or faded out)."""
+        try:
+            loc = self.page.locator(selector).first
+            return loc.is_visible() and loc.evaluate(ON_SCREEN_JS, timeout=1000)
+        except Exception as e:
+            if _closed(e):
+                raise BrowserClosed("the ERP window was closed")
+            return False
+
+    def _press_ok(self, ok):
+        """OK on a message box that was already judged harmless. This must never stop an order: when an ordinary click cannot be made
+        (sliding, fading or covered box) the button is pressed from inside the page; a box that stays is met again by the next step."""
+        button = self.page.locator(ok).first
+        for attempt in (lambda: button.click(timeout=3000), lambda: button.evaluate("e => e.click()", timeout=1000)):
+            try:
+                attempt()
+                break
+            except Exception as e:
+                if _closed(e):
+                    raise BrowserClosed("the ERP window was closed")
+                log.warning("the OK button of an ERP message could not be clicked normally: %s", type(e).__name__)
+        end = time.monotonic() + 3
+        while self._showing(ok) and time.monotonic() < end:
+            self.page.wait_for_timeout(200)
 
     @staticmethod
     def _squeeze(t):

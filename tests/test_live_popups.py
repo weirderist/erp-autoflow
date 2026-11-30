@@ -253,6 +253,37 @@ def test_practice_mode_never_presses_save(page_and_adapter):
     assert saved(page) == 0 and page.input_value("#f") == "x"
 
 
+# ---------------------------------------------------------------- the ERP's box stays in the page: its OK button must never stop an order
+def box(style, extra=""):
+    return ("<input id=f><div id=ov style='position:fixed;background:#fff;" + style + "'><span id=AlertlabelFL>Data Loaded SuccessFully</span>"
+            "<button id=btnOkR onclick=\"window.ok=(window.ok||0)+1; ov.remove()\">OK</button></div>" + extra)
+
+
+def test_an_ok_button_under_another_layer_is_pressed_anyway_and_the_order_goes_on(page_and_adapter):
+    a, page = page_and_adapter
+    page.set_default_timeout(15000)
+    page.set_content(box("top:10px;left:10px;z-index:1", "<div style='position:fixed;top:0;left:0;width:600px;height:60px;z-index:5'></div>"
+                         "<input id=g style='margin-top:90px'>"))
+    run(a, [{"do": "fill", "selector": "#g", "value": "x"}])
+    assert page.evaluate("window.ok") == 1 and page.input_value("#g") == "x"
+
+
+@pytest.mark.parametrize("style", ["top:-300px;left:10px", "top:10px;left:10px;opacity:0", "top:10px;left:10px;visibility:hidden"])
+def test_a_closed_box_left_in_the_page_is_not_a_message(page_and_adapter, style):
+    a, page = page_and_adapter
+    page.set_content("<div style='height:200px'></div>" + box(style))
+    assert a._message_box() is None
+    run(a, [{"do": "popup", "optional": True, "timeout_ms": 500}, {"do": "fill", "selector": "#f", "value": "x"}])
+    assert page.evaluate("window.ok || 0") == 0 and page.input_value("#f") == "x"
+
+
+def test_an_ok_button_that_cannot_be_pressed_at_all_does_not_stop_the_order(page_and_adapter):
+    a, page = page_and_adapter
+    page.set_content("<span id=AlertlabelFL>Data Loaded SuccessFully</span><button id=btnOkR disabled>OK</button><input id=f>")
+    run(a, [{"do": "fill", "selector": "#f", "value": "x"}])
+    assert page.input_value("#f") == "x"
+
+
 # ---------------------------------------------------------------- the browser sandbox, with one fallback
 class FakePage:
     def set_default_timeout(self, ms):

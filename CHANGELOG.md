@@ -1,3 +1,6 @@
+## 0.8.4
+- An ERP message box whose OK button cannot be clicked (covered, sliding or left in the page) no longer stops an order.
+
 ## 0.8.3
 - The first-order check judges only the boxes the program fills before that Save (not the ERP's own rate, exchange rate, date, article number or ticks). If it still stops, your Approve saves the order without asking again.
 
