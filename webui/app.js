@@ -348,15 +348,23 @@ async function openFile(fid) {
   }
   const canReview = ["needs_review", "failed", "rehearsed"].includes(f.status) && !!f.extracted;
   const canReread = ["failed", "skipped", "error"].includes(f.status);
+  const stages = f.stages || { saved: [], unsure: [] };
+  const waiting = ["needs_review", "failed"].includes(f.status);
+  const unsure = waiting ? stages.unsure : [];
+  const onlyCarryOn = stages.staged && unsure.length > 0;                    // approving would only come back with the same question
+  const shot = (f.entries || []).find(e => !e.ok && e.screenshot);
   const buttons = h("div", { class: "btnrow" },
-    canReview ? h("button", { class: "primary", onclick: () => act(() => send("approve", false)) }, "Values are correct: approve") : null,
-    canReview ? anyway : null,
+    unsure.length ? h("button", { class: "primary", onclick: () => { if (confirm("Look in the ERP first. Is this really saved there: " + unsure.join(", ") + "? The program will NOT type it again and carries on with the next step.")) act(async () => { await api("files/" + fid + "/carry-on", "POST"); open = null; }); } }, "It was saved in the ERP, carry on") : null,
+    canReview && !onlyCarryOn ? h("button", { class: unsure.length ? "" : "primary", onclick: () => act(() => send("approve", false)) }, waiting && stages.saved.length ? "Carry on (enters only what is missing)" : "Values are correct: approve") : null,
+    canReview && !onlyCarryOn ? anyway : null,
     canReview || f.status === "error" ? h("button", { onclick: () => { if (confirm("Skip this file? It will not be entered. You can bring it back later with 'Read again' on the Files page.")) act(() => send("skip", false)); } }, "Skip this file") : null,
     canReread ? h("button", { class: canReview ? "" : "primary", onclick: () => act(async () => { await api("files/" + fid + "/retry", "POST"); open = null; }) }, "Read again") : null);
   root.replaceChildren(h("button", { onclick: () => { open = null; render(true); } }, "← Back"),
     h("div", { class: "split" }, h("div", {}, h("iframe", { src: "/api/files/" + fid + "/pdf" }), h("a", { href: "/api/files/" + fid + "/pdf", target: "_blank", class: "small mut" }, "Open the PDF in a new window")),
       h("div", { class: "stack" },
         h("div", { class: "card" }, h("div", { class: "card-t" }, f.name), h("p", { class: "mut small" }, (f.buyer || "") + " · " + STATUS_TEXT[f.status] + (f.reason ? ": " + human(f.reason) : "")), probBox,
+          waiting && (stages.saved.length || unsure.length) ? h("p", { class: "note" }, (stages.saved.length ? "Saved in the ERP: " + stages.saved.join(", ") + ". " : "") + (unsure.length ? "Not sure: " + unsure.join(", ") + "." : "")) : null,
+          waiting && shot ? h("p", {}, h("a", { href: "/api/shots/" + shot.screenshot, target: "_blank" }, "Open the picture of the ERP when it stopped")) : null,
           lowc.size ? h("p", { class: "note" }, "Some values came from a scan with low confidence: check them against the PDF.") : null),
         ex.manual ? h("div", { class: "card" }, h("div", { class: "card-t" }, "Enter this order by hand here, not in the ERP"),
           h("p", { class: "mut small" }, "Type the values from the PDF into the boxes below and press approve. The program enters the order into the ERP for you and learns this layout from what you typed, so similar orders need no typing. Typing it in the ERP yourself teaches the program nothing; if you already did, press 'Skip this file'.")) : null,
@@ -470,7 +478,7 @@ async function settings(force) {
         row("Browser for the ERP", browser), row("Hide the browser window", hl, "Leave off until the first live order has been watched."),
         row("Most Claude calls per hour", cap, "A safety limit."),
         row("Harmless pop-up texts (one phrase per line)", okTexts, "A message containing one of these is closed with OK even if it has a danger word. At least 5 characters each."),
-        row("Extra words that stop the order (one per line)", harmless, "ERP messages saying error, delete, remove, overwrite, discard, fail or not saved already stop the order and show you the exact text. Add other words here. Every other message, warnings too, is closed with OK."))),
+        row("Extra words that stop the order (one per line)", harmless, "ERP messages saying error, delete, remove, overwrite, discard, fail or not saved already stop the order and show you the exact text. Add other words here. Right after a Save, a message that does not read like done (saved, success, added, updated) also stops it: add its text on the left if it is fine. Every other message, warnings too, is closed with OK."))),
     h("div", { class: "btnrow" }, h("button", { class: "primary", onclick: save }, "Save settings"), h("button", { onclick: () => { open = null; settings(true); } }, "Discard changes")), upd, programCard());
 }
 async function formats() {
@@ -507,7 +515,7 @@ async function claude(force) {
   if (open && !force) return;
   const root = $("#tab-claude"), u = S.claude;
   root.replaceChildren(h("div", { class: "card" }, h("div", { class: "card-t" }, "Claude"),
-    h("p", { class: "mut small" }, "Claude learns new buyer formats and fills in doubtful values. Every digit is hidden from it; the program reads the real values from the PDF and checks them."),
+    h("p", { class: "mut small" }, "Claude learns new buyer formats and fills in doubtful values with every digit hidden; the program reads the real values from the PDF and checks them. Two things are shown to it unhidden: the first order of a new format before it is saved, and a picture of the ERP page when entry gets stuck (never a sign-in page or password)."),
     h("dl", {}, h("dt", {}, "Installed"), h("dd", {}, u.installed ? "yes" : "NO: install Claude Code on this PC"), h("dt", {}, "Calls in the last hour"), h("dd", {}, u.calls_hour + " of " + u.cap_hour),
       u.blocked_until ? [h("dt", {}, "Paused until"), h("dd", {}, when(u.blocked_until))] : null),
     h("div", { class: "btnrow" }, h("button", { onclick: () => act(async () => { const r = await api("claude/selftest", "POST"); selftest = r.ok ? "Claude is working." : "Claude is NOT working: " + (r.error || "no answer"); }) }, "Test Claude connection (uses 1 call)")),

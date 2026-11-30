@@ -32,10 +32,10 @@ import time
 import traceback
 from pathlib import Path
 
-from . import autofix, envfile, firstcheck, labels, updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, settings, validate as V
+from . import autofix, envfile, firstcheck, labels, updater, claude_cli, extract as X, fingerprint, localdraft, learn, mapping, paths, pdfread, readers, recipe, rules, settings, stuck, validate as V
 from .db import DB
 from .erp import Aborted, BrowserClosed, CheckStop, ERPError, OrderNotFound, Stopped, make_adapter
-from .erp.base import compare_values
+from .erp.base import STAGE_DONE, STAGE_NAMES, ClaudeWait, MissingValue, compare_values
 
 log = logging.getLogger("erpflow")
 ACTIVE_BATCH = ("running", "paused", "stopped")
@@ -125,6 +125,7 @@ class Engine:
         self.login_wait = False              # the ERP window is waiting for a person to sign in
         self.login_message = None            # why it needs a person (automatic sign-in did not work)
         self.checker = lambda db, system, prompt, schema: claude_cli.ask_json(db, system, prompt, schema, kind="check", fast=True)
+        self.stuck_asker = stuck.ask                      # looks at the ERP page when live entry stops, before a person is asked
         self.check_ready = self._claude_not_ready
         self._picked = None                  # the file enter_next is working on
         self._fix_wait = 0                   # Claude's usage limit: when to try the doubtful values again
@@ -233,6 +234,8 @@ class Engine:
             raise ValueError("this batch is not paused")
         self.last_error = None
         self.abort.clear()
+        self.db.kv_set("stopped_in_a_row", None)
+        self.db.kv_set("erp_open_tries", None)
         self.db.update("batches", b["id"], status="running", pause_reason=None)
         self.db.event("info", f"batch {b['id']} resumed")
 
@@ -905,6 +908,36 @@ class Engine:
                 self.db.event("info", f"format {fid} reproduces the order that was entered by hand: it is used for similar orders (the first {cfg['review_first_n']} are still checked by a person)")
             except Exception as e:
                 self.db.event("warn", f"format request {pid} could not be approved automatically: {e}")
+        elif status == "awaiting_approval" and p["kind"] != "study":
+            self._approve_if_clean(p, report, out)
+
+    def _approve_if_clean(self, p, report, out):
+        """A format Claude (or the built-in reader) wrote is used without asking when there is nothing to guide: it reads the sample with
+        no problem at all, names the buyer, and the figures are confirmed by a printed total or by Claude's check of the first order
+        before it is saved. Anything missing or doubtful goes to a person, as does a second repair of the same layout."""
+        cfg = settings.load()
+        if not cfg.get("auto_approve_formats", True):
+            return
+        d = recipe.RecipeDraft.model_validate_json(p["draft_a"])
+        ex = out.get("a") or {}
+        buyer = (d.buyer or "").strip()
+        if not buyer or "[x]" in buyer.lower():
+            buyer = str(ex.get("header", {}).get("buyer") or "").strip()
+        totals = ex.get("totals") or {}
+        confirmed = totals.get("total_qty") is not None or totals.get("total_amount") is not None or cfg.get("first_entry_check", True)
+        clean = not any(report["problems"].values())
+        if "b" in out:                                        # two drafts: they must read the same
+            clean = clean and (ex.get("header"), ex.get("lines")) == (out["b"].get("header"), out["b"].get("lines"))
+        if not (buyer and ex.get("lines") and clean and confirmed):
+            return
+        if p["kind"] == "repair" and not self._first_time(f"auto_repair:{p['cluster_id']}"):
+            return
+        try:
+            fid = self.approve_proposal(p["id"], "a", buyer)
+            self.db.event("info", f"format {fid} ({buyer}) read its sample without any problem: approved automatically. It can be removed "
+                          "on the Buyer formats page")
+        except Exception as e:
+            self.db.event("warn", f"format request {p['id']} could not be approved automatically: {e}")
 
     def approve_proposal(self, pid, choice, buyer, sizes=None):
         with self.work:
@@ -1134,6 +1167,10 @@ class Engine:
             if merr:
                 return [{"kind": "structural", "path": "mapping", "msg": merr}]
             self.db.set_file(fid, "ready", reason=None, extracted_json=json.dumps(ex), problems_json=json.dumps(probs), edited=int(edited))
+            self.db.kv_set(f"stuck:{fid}", None)             # a person has looked: Claude may help again
+            self.db.kv_set(f"autos:{fid}", None)
+            self.db.kv_set(f"lookups:{fid}", None)
+            self.db.kv_set(f"wait_until:{fid}", None)
             self._reopen_batch(f["batch_id"])
             if fid in self._hold_ids():
                 self._hold_set(self._hold_ids() - {fid})             # a person has checked this order against the ERP
@@ -1300,18 +1337,185 @@ class Engine:
                 put(n, state)
         return hook
 
+    def _entry_hook(self, fid, lines):
+        """The hook given to the adapter: the same bookkeeping, plus one plain Activity line per finished stage."""
+        inner = self._line_hook(fid)
+
+        def hook(state, n, stage=None, info=None):
+            line = f" (line {n})" if n and lines > 1 else ""
+            if state == "skipped":
+                what = STAGE_NAMES.get(stage, stage) if stage else "the whole line"
+                self.db.event("info", f"{what}{line}: already saved in the ERP, not typed again", fid)
+                return
+            before = _stage_tokens(self._line_state(fid).get(n)).get(stage) if stage else None
+            inner(state, n, stage, info)
+            if stage and state == "saved" and before != "saved":
+                self.db.event("info", STAGE_DONE.get(stage, f"{stage} saved") + line, fid)
+                stages = self.db.kv_get(f"stages:{fid}") or []
+                if stage == "shipment" and stages and "rate" not in stages:     # one Save in the ERP stores sizes and rates together
+                    self.db.event("info", STAGE_DONE["rate"] + line, fid)
+        return hook
+
+    def stage_state(self, fid):
+        """What the program knows about the steps of this order: {"saved": [...], "unsure": [...]} in plain words.
+        unsure = Save was pressed and no clear answer came back."""
+        st = self._line_state(fid)
+        out = {"saved": [], "unsure": [], "staged": any(_stage_tokens(v) for v in st.values())}
+        many = len([n for n in st if n]) > 1
+        for n, v in sorted(st.items()):
+            line = f" (line {n})" if n and many else ""
+            toks = _stage_tokens(v)
+            if toks:
+                for stage, state in toks.items():
+                    out["saved" if state == "saved" else "unsure"].append(STAGE_NAMES.get(stage, stage) + line)
+            elif v == "saved":
+                out["saved"].append(f"line {n}" if n else "the order")
+            elif n:                                          # a whole-order Save ("line 0") is settled by approving, as before
+                out["unsure"].append(f"line {n}")
+        return out
+
+    def carry_on(self, fid):
+        """'It was saved in the ERP, carry on': a person looked in the ERP. The unsure steps count as saved (never typed again) and the
+        program continues with the next one."""
+        with self.work:
+            self._not_updating()
+            f = self.db.one("SELECT * FROM files WHERE id=?", (fid,))
+            if not f or f["status"] not in ("needs_review", "failed"):
+                raise ValueError("this file is not waiting for you")
+            unsure = self.stage_state(fid)["unsure"]
+            if not unsure:
+                raise ValueError("nothing of this order is unsure")
+            for n, v in self._line_state(fid).items():
+                toks = _stage_tokens(v)
+                new = ";".join(f"{k}=saved" for k in toks) if toks else "saved" if n else v
+                self.db.run("UPDATE line_commits SET state=?, ts=? WHERE file_id=? AND line_no=?", (new, time.time(), fid, n))
+            self.db.set_file(fid, "ready", reason=None)
+            self.db.kv_set(f"stuck:{fid}", None)             # a person has looked: Claude may help again
+            self.db.kv_set(f"autos:{fid}", None)
+            self._reopen_batch(f["batch_id"])
+            if fid in self._hold_ids():
+                self._hold_set(self._hold_ids() - {fid})
+            self.db.event("warn", f"a person confirmed it is saved in the ERP: {', '.join(unsure)}. Carrying on with the next step", fid)
+            b = self.db.one("SELECT id, status FROM batches WHERE id=?", (f["batch_id"],))
+            if b and b["status"] == "paused":
+                self.batch_resume(b["id"])
+
+    # ------------------------------------------------------------------ stuck: Claude looks first
+    def _on_stuck(self, fid):
+        """What the adapter calls when live entry stops: one Claude call -> its answer, or None (a person decides, as before)."""
+        def ask(info):
+            if not settings.load().get("claude_stuck_help", True):
+                return None
+            used = self.db.kv_get(f"stuck:{fid}") or {}
+            step = info["stage_key"]
+            if step in used:                     # one automatic recovery per step: the second stop is a person's, with what Claude said
+                self.db.event("info", f"Claude already helped once at the {info['stage']} step, so a person decides now. Claude said: {used[step]}", fid)
+                return {"saved": "unknown", "action": "ask_person", "message_is_harmless": False, "reason": used[step], "selector": ""}
+            info["saved"] = ", ".join(self.stage_state(fid)["saved"]) or "nothing yet"
+            self.current = "Claude is looking at the ERP page…"
+            try:
+                answer = self.stuck_asker(self.db, info)
+            except claude_cli.ClaudeCapped as e:
+                wait = ClaudeWait(f"{info['stage']} stage: waiting for Claude (its usage limit is reached)")
+                wait.until = e.retry_after
+                raise wait from None
+            except Exception as e:                                 # not installed, not signed in, odd answer: exactly as without Claude
+                self.db.event("warn", f"Claude could not be asked about this stop ({type(e).__name__}: {str(e)[:200]}): a person decides", fid)
+                return None
+            used[step] = answer["reason"]
+            self.db.kv_set(f"stuck:{fid}", used)
+            self.db.event("info", f"Claude looked at the {info['stage']} stop: {answer['reason']} (saved: {answer['saved']}, suggests: "
+                          f"{answer['action'].replace('_', ' ')})", fid)
+            return answer
+        return ask
+
+    def _learn_popup(self, text):
+        """A message Claude called harmless AND the ERP check confirmed: closed with OK from now on, without another call."""
+        phrase = " ".join(text.split())[:120]
+        have = settings.load().get("harmless_popups", [])
+        if len(phrase) >= 5 and phrase not in have:
+            settings.save_local({"harmless_popups": have + [phrase]})
+            self.db.event("info", f'Claude: "{phrase}" is noted as a harmless ERP message (Settings page, Harmless pop-up texts)')
+
+    # ------------------------------------------------------------------ going on without a person
+    @staticmethod
+    def _autonomous():
+        return not settings.load()["entry"]["pause_on_failure"]
+
+    def _order_stopped(self, fid, why):
+        """One order needs a person. The batch goes on with the others, unless two in a row stop: then something is wrong with the ERP
+        and entering more would only leave more half-entered orders."""
+        stopped = [x for x in self.db.kv_get("stopped_in_a_row") or [] if x != fid] + [fid]
+        self.db.kv_set("stopped_in_a_row", stopped)
+        if not self._autonomous():
+            self._pause(why)
+        elif len(stopped) >= 2:
+            self._pause(f"Two orders in a row stopped, so the batch waits. See Needs you. Last: {why}")
+
+    def _later(self, fid, seconds, why):
+        """Tried again by itself, nobody is asked. Nothing saved in the ERP is typed again (a Save that was pressed is only looked for)."""
+        until = time.time() + seconds
+        self.db.kv_set(f"wait_until:{fid}", until)
+        self.db.set_file(fid, "ready", reason=f"{why}. It is tried again by itself after {time.strftime('%H:%M', time.localtime(until))}.")
+
+    def _first_time(self, key, limit=1):
+        """True the first `limit` times for this key (cleared when the order goes through or a person acts)."""
+        n = (self.db.kv_get(key) or 0) + 1
+        self.db.kv_set(key, n)
+        return n <= limit
+
+    def _failed_twice(self, fid, sig):
+        """True when this order stopped at the very same step the last time too."""
+        if not sig:
+            return False
+        last = self.db.kv_get(f"fail_at:{fid}")
+        self.db.kv_set(f"fail_at:{fid}", sig)
+        return last == sig
+
+    def _stage_note(self, fid, total, st):
+        """'The order is created in the ERP. Style, Shipment and Rates are not entered yet. '"""
+        post = _stage_tokens(st.get(0)).get("post")
+        text = [{"saved": "The order is created in the ERP.", None: "The order is not created in the ERP yet."}.get(
+            post, "The order may or may not be created in the ERP.")]
+        groups = {"entered": [], "unsure": [], "todo": []}
+        for n in range(1, max(total, 1) + 1):
+            toks = _stage_tokens(st.get(n))
+            for stage in self.db.kv_get(f"stages:{fid}") or list(STAGE_NAMES):
+                if stage == "post":
+                    continue
+                name = "Rates" if stage == "rate" else STAGE_NAMES.get(stage, stage.capitalize())
+                state = "saved" if st.get(n) == "saved" else toks.get(stage)
+                groups["entered" if state == "saved" else "unsure" if state else "todo"].append(name + (f" (line {n})" if total > 1 else ""))
+        for key, many, one in (("entered", "are entered", "is entered"), ("unsure", "may or may not be saved", "may or may not be saved"),
+                               ("todo", "are not entered yet", "is not entered yet")):
+            names = groups[key]
+            if names:
+                listed = ", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]
+                text.append(f"{listed} {many if len(names) > 1 or names[0].startswith('Rates') else one}.")
+        return " ".join(text) + " "
+
+    def _look_for_order(self, fid, values):
+        """A stop with the Order's Save unanswered: look in the ERP's order list, so the card never says 'maybe' about an order that is there."""
+        if _stage_tokens(self._line_state(fid).get(0)).get("post") != "intent":
+            return
+        try:
+            look = self.adapter.find_order(values)
+        except Exception as e:                                       # looking must never make things worse
+            self.db.event("warn", f"could not look for the order in the ERP: {e}", fid)
+            return
+        if look and look.get("found"):
+            self._entry_hook(fid, len(values["lines"]))("saved", 0, "post")
+            self.db.kv_set(f"order_ref:{fid}", look["order_ref"])
+
     def _saved_note(self, fid, total):
         st = self._line_state(fid)
-        saved = sorted(n for n, v in st.items() if v == "saved" and n)
-        unsure = sorted(n for n, v in st.items() if (v == "intent" or "intent" in _stage_tokens(v).values()) and n)
-        part = sorted(n for n, v in st.items() if n and _stage_tokens(v) and n not in unsure)
-        post = _stage_tokens(st.get(0)).get("post")
-        extra = (" The order itself was " + ("created" if post == "saved" else "possibly created") + " in the ERP.") if post else ""
-        if not saved and not unsure and not part and not post:
+        if any(_stage_tokens(v) for v in st.values()):
+            return self._stage_note(fid, total, st)
+        saved = sorted(n for n, v in st.items() if v == "saved" and n)       # an ERP that saves line by line (no stages)
+        unsure = sorted(n for n, v in st.items() if v == "intent" and n)
+        if not saved and not unsure:
             return ""
-        t = f"{len(saved)} of {total} line(s) were saved in the ERP before this stopped" + extra
-        if part:
-            t += f"; line(s) {', '.join(map(str, part))} are partly saved"
+        t = f"{len(saved)} of {total} line(s) were saved in the ERP before this stopped"
         if unsure:
             t += f"; line(s) {', '.join(map(str, unsure))} may or may not have been saved"
         return t + ". "
@@ -1386,10 +1590,10 @@ class Engine:
         if not look["found"]:
             if rehearsal:
                 return set(), {}, set(), None
-            if _stage_tokens(st.get(0)).get("post") == "saved":
-                return set(), {}, set(), ("the program wrote down that this order was created in the ERP, but searching the ERP does not find it. "
-                                          "Look in the ERP; if it is really not there, delete this file's notes by using Skip and drop the PDF in again")
-            self.db.run("DELETE FROM line_commits WHERE file_id=?", (fid,))            # nothing of it exists: any 'intent' was a Save that never arrived
+            if st:                                      # a Save was pressed for this order before: it is never posted again by itself
+                return set(), {}, set(), ("Save was pressed for this order before, but searching the ERP does not find it. Look in the ERP. "
+                                          "If the order is not there, create it there by hand, then press 'It was saved in the ERP, carry on' "
+                                          "(or press Skip this file).")
             self.db.kv_set(f"order_ref:{fid}", None)
             return set(), {}, set(), None
         eref = look["order_ref"]
@@ -1407,44 +1611,58 @@ class Engine:
             raise
         except Exception:
             seen = None
-        if seen is None or "lines" not in seen:
-            if rehearsal:
-                return set(), known, {(0, "post")}, None
-            return set(), known, set(), ("the order exists in the ERP but its lines could not be read: check it, then approve to continue")
-        rows = list(seen["lines"])
-        skip_lines, skip_stages = set(), {(0, "post")}
+        readable = seen is not None and "lines" in seen
+        if not readable and not rehearsal and self.db.kv_get(f"adopt_ok:{fid}") == eref:
+            return set(), known, set(), ("the order exists in the ERP (this program did not create it) and its lines could not be read: "
+                                         "finish it in the ERP, then press Skip this file")
+        # An order this program created: what the ERP shows settles what it can; for the rest the program's own notes decide, because every
+        # Save is written down before it is pressed. A step whose Save was pressed is never typed again (unless the ERP shows it is not there).
+        rows = list(seen["lines"]) if readable else []
+        skip_lines, skip_stages, unsure = set(), {(0, "post")}, []
+        # tried again by itself: nobody was asked yet, so the program first looks in the ERP for the unsure steps
+        waited = not rehearsal and hasattr(ad, "stage_saved") and self.db.kv_get(f"wait_until:{fid}")
         for n, line in enumerate(values["lines"], 1):
+            if st.get(n) == "saved":
+                skip_lines.add(n)
+                continue
+            toks = _stage_tokens(st.get(n))
             idx = next((i for i, e in enumerate(rows) if _same_line(line, e)), None)
             blind = [e for e in rows if not _comparable(line, e)]           # rows that show sizes only
-            if idx is None and blind:
-                if any(_has_qty(e) for e in blind):
-                    return set(), known, set(), (f"the ERP already shows size quantities for this order that differ from line {n} of the PDF: "
-                                                 "correct the order in the ERP, then press Skip this file")
-                toks = _stage_tokens(st.get(n))                             # the ERP says nothing: only the program's own notes can
-                if st.get(n) == "saved" or "intent" in toks.values():
-                    return set(), known, set(), (f"line {n} may or may not be in the ERP and it cannot be read there: finish the order in "
-                                                 "the ERP, then press Skip this file")
-                skip_stages |= {(n, k) for k, v in toks.items() if v == "saved"}
-                continue
-            if idx is None:
-                if not rehearsal:
-                    self.db.run("DELETE FROM line_commits WHERE file_id=? AND line_no=?", (fid, n))
-                continue
-            erow = rows.pop(idx)
-            want = {k: v for k, v in (line.get("sizes") or {}).items() if v not in (None, "", 0)}
-            have = erow.get("sizes")
-            if want and have is None:
-                return set(), known, set(), (f"line {n} is in the ERP but its sizes cannot be read back: check it in the ERP, then approve")
-            if want and have:
-                if compare_values({"header": {}, "lines": [{"sizes": want}]}, {"lines": [{"sizes": have}]}):
-                    return set(), known, set(), (f"line {n} is in the ERP with DIFFERENT sizes than the PDF: correct it in the ERP, then press Skip this file")
-                skip_lines.add(n)                                  # style and shipment are both there
-                if not rehearsal:
-                    self._line_hook(fid)("saved", n)
-            else:
-                skip_stages.add((n, "style"))                      # the style is there, the shipment (sizes) is not
-                if not rehearsal:
-                    self._line_hook(fid)("saved", n, "style")
+            if idx is None and blind and any(_has_qty(e) for e in blind):
+                return set(), known, set(), (f"the ERP already shows size quantities for this order that differ from line {n} of the PDF: "
+                                             "correct the order in the ERP, then press Skip this file")
+            if idx is not None:
+                erow = rows.pop(idx)
+                want = {k: v for k, v in (line.get("sizes") or {}).items() if v not in (None, "", 0)}
+                have = erow.get("sizes")
+                if want and have is None:
+                    return set(), known, set(), (f"line {n} is in the ERP but its sizes cannot be read back: finish the order in the ERP, "
+                                                 "then press Skip this file")
+                if want and have:
+                    if compare_values({"header": {}, "lines": [{"sizes": want}]}, {"lines": [{"sizes": have}]}):
+                        return set(), known, set(), (f"line {n} is in the ERP with DIFFERENT sizes than the PDF: correct it in the ERP, "
+                                                     "then press Skip this file")
+                    toks.update(style="saved", shipment="saved")      # style and shipment are both there; a later step (rate) is not skipped
+                else:
+                    toks["style"] = "saved"                           # the style is there ...
+                    toks.pop("shipment", None)                        # ... and the ERP shows it has no shipment yet
+            if waited:
+                for k in [k for k, v in toks.items() if v == "intent"]:
+                    if ad.stage_saved(values, known, n, k):
+                        toks[k] = "saved"
+                        self.db.event("info", f"{STAGE_NAMES.get(k, k)} (line {n}) was found in the ERP: not typed again", fid)
+            if toks and not rehearsal:
+                self.db.run("INSERT INTO line_commits(file_id, line_no, state, ts) VALUES(?,?,?,?) ON CONFLICT(file_id, line_no) DO "
+                            "UPDATE SET state=excluded.state, ts=excluded.ts",
+                            (fid, n, ";".join(f"{k}={v}" for k, v in toks.items()), time.time()))
+            skip_stages |={(n, k) for k, v in toks.items() if v == "saved"}
+            unsure += [f"{STAGE_NAMES.get(k, k)} (line {n})" for k, v in toks.items() if v != "saved"]
+            if st.get(n) == "intent":
+                unsure.append(f"line {n}")
+        if unsure and not rehearsal:
+            return set(), known, set(), (f"{', '.join(unsure)} may or may not be saved in the ERP (Save was pressed, no clear answer). Look at "
+                                         f"order {eref} in the ERP. If it is there, press 'It was saved in the ERP, carry on' (if it is not, add "
+                                         "it there by hand first). Otherwise press Skip this file.")
         return skip_lines, known, skip_stages, None
 
     def _adapter_sig(self):
@@ -1478,6 +1696,9 @@ class Engine:
                     return True
         finally:
             self.current = None
+        if self._autonomous():                      # nothing is typed while it is down: simply look again
+            self.stop_threads.wait(5)
+            return False
         self._pause("The ERP cannot be reached (network or server down). Nothing was entered. Press Resume when it is back.")
         return False
 
@@ -1494,8 +1715,21 @@ class Engine:
                              + "Press Approve to try once more, or Skip this file.")
             self.db.event("error", traceback.format_exc()[-700:], self._picked)
             self._drop_adapter()
-            self._pause(f"{f['name']} could not be entered: see Needs you")
+            self._order_stopped(self._picked, f"{f['name']} could not be entered: see Needs you")
             return True
+
+    def _healed(self):
+        """The program corrected one selector of the step file and saw the result in the ERP: that is no new ERP setup, so the batch
+        does not pause again to have the first order checked by eye."""
+        if self.db.kv_get("live_verified"):
+            self.db.kv_set("live_verified", self._adapter_sig())
+
+    def _claude_busy_until(self):
+        """When Claude can be asked again, if it is at its usage limit now; else None."""
+        until, cap = self.db.kv_get("claude_blocked_until"), settings.load()["claude"]["max_calls_per_hour"]
+        if until and until > time.time():
+            return until
+        return time.time() + 600 if claude_cli.calls_last_hour(self.db) > max(cap - 5, 0) else None
 
     def _claude_not_ready(self):
         if not claude_cli.find_binary():
@@ -1529,6 +1763,9 @@ class Engine:
         fid = row["id"]
         saved = ("ERP problem AFTER Save: " + self._saved_note(fid, len(values["lines"]))) if committed else ""
         if e.report is None:
+            if self._autonomous() and not committed and self._claude_busy_until():       # at the usage limit: wait, ask nobody
+                self._later(fid, max(self._claude_busy_until() - time.time(), 60), "Waiting for Claude (usage limit) to check this order")
+                return True
             if committed:
                 self.db.set_file(fid, "needs_review", reason=saved + f"{e}. Check the ERP, then approve to enter only what is missing.")
             else:
@@ -1555,14 +1792,15 @@ class Engine:
         self.db.set_file(fid, "needs_review", reason=saved + f"{e}. How to enter it properly: {how} "
                          + (f"Already corrected on this form: {'; '.join(fixed)[:300]}. " if fixed else "")
                          + "Check the values, then press Approve (Claude checks again), or enter it in the ERP and press Skip this file.")
-        self._pause(f"{row['name']}: Claude stopped the first order of this format. See Needs you.")
+        self._order_stopped(fid, f"{row['name']}: Claude stopped the first order of this format. See Needs you.")
         return True
 
     def _enter_next(self):
-        row = self.db.one("SELECT f.* FROM files f JOIN batches b ON b.id=f.batch_id WHERE f.status='ready' AND b.status='running' "
-                          "ORDER BY f.id LIMIT 1")
+        ready = self.db.all("SELECT f.* FROM files f JOIN batches b ON b.id=f.batch_id WHERE f.status='ready' AND b.status='running' "
+                            "ORDER BY f.id")
+        row = next((r for r in ready if (self.db.kv_get(f"wait_until:{r['id']}") or 0) <= time.time()), None)
         if not row:
-            self._finish_batches()
+            self._finish_batches()                      # (an order waiting to be tried again is still Ready: its batch stays open)
             return False
         fid = self._picked = row["id"]
         ex = json.loads(row["extracted_json"])
@@ -1598,7 +1836,7 @@ class Engine:
             return True                                             # the file stays 'ready'; the batch is paused (or the person paused it)
         skip, known, skip_stages, problem = set(), {}, set(), None
         try:
-            self._open_adapter()
+            self._open_adapter().note = lambda text: self.db.event("info", f'ERP message: "{text}"', fid)
             if getattr(self.adapter, "staged", False):
                 skip, known, skip_stages, problem = self._resolve_staged(row, values, rehearsal)
             elif not rehearsal:
@@ -1609,17 +1847,32 @@ class Engine:
         except Exception as e:                                      # not signed in, no browser, server error: the order waits, a person is told
             self._drop_adapter()
             self.db.event("warn", f"the ERP could not be opened: {e}", fid)
+            if self._autonomous() and not getattr(e, "stop_batch", False) and self._first_time("erp_open_tries", 3):
+                self._later(fid, 60, f"The ERP could not be opened, nothing was typed ({str(e)[:200]})")
+                return True
             self._pause(f"{e}. Nothing was typed. Sign in with Open ERP, then press Resume." if getattr(e, "stop_batch", False)
                         else f"The ERP could not be opened, nothing was typed. Press Open ERP, sign in, then press Resume. ({e})")
             return True
         if problem:                                     # this file only: the window (and the sign-in) stays for the next one
+            hiccup = problem.startswith("the ERP could not be asked")          # a slow list: looked at again before anyone is asked
+            if self._autonomous() and hiccup and self._first_time(f"lookups:{fid}", 2):
+                self._later(fid, 60, problem.split(":")[0])
+                return True
             self.db.set_file(fid, "needs_review", reason=problem)
+            if self._failed_twice(fid, "lookup:" + problem[:200]):
+                self._pause(f"{row['name']} stopped twice in a row for the same reason. See Needs you: {problem[:200]}")
+            elif self._autonomous() and (hiccup or self._line_state(fid)):
+                self._order_stopped(fid, f"{row['name']}: {problem[:200]}")
             return True
         first = None
         if not rehearsal and getattr(self.adapter, "supports_check", False) and settings.load().get("first_entry_check", True):
             k = firstcheck.key(row["format_id"], row["cluster_id"], values["header"])
             if not firstcheck.passed(self.db, k):
                 why = self.check_ready()
+                if why and self._autonomous() and self._claude_busy_until():
+                    self._later(fid, max(self._claude_busy_until() - time.time(), 60),
+                                "Waiting for Claude (usage limit) to check this first order of its format. Nothing was typed")
+                    return True
                 if why:
                     self._pause(f"{why} This is the first order of its format, so Claude must check it before it is saved. Nothing was typed. "
                                 "Press Resume later.", level="warn")
@@ -1637,23 +1890,38 @@ class Engine:
             self.stop_threads.wait(0.5)
             return True
         self.current = row["name"]
+        if getattr(self.adapter, "stage_names", None):
+            self.db.kv_set(f"stages:{fid}", self.adapter.stage_names)          # so a message can say what is still to be done
         rec = dict(file_id=fid, po_key=po_key, mode="rehearsal" if rehearsal else "live", ts=time.time(), ok=0, committed=0)
+        self.db.kv_set(f"wait_until:{fid}", None)
         try:
+            ad = self._open_adapter()
+            ad.on_stuck = None if rehearsal else self._on_stuck(fid)
+            ad.on_learn = self._learn_popup
+            ad.on_healed = self._healed
+            ad.tell = lambda text: self.db.event("info", text, fid)
             if first:
                 self._open_adapter().before_save = self._before_save(row, values, first)
-            res = self._open_adapter().enter(values, rehearsal, self.abort, f"f{fid}", skip_lines=skip, hook=None if rehearsal else self._line_hook(fid),
-                                     skip_stages=skip_stages, known=known)
+            res = self._open_adapter().enter(values, rehearsal, self.abort, f"f{fid}", skip_lines=skip,
+                                             hook=None if rehearsal else self._entry_hook(fid, len(values["lines"])),
+                                             skip_stages=skip_stages, known=known)
         except Aborted:
-            self.db.set_file(fid, "ready", reason="emergency stop pressed before Save: nothing was saved")
+            if not rehearsal and self._line_state(fid):         # an earlier attempt saved something: never "nothing was saved"
+                self.db.set_file(fid, "needs_review", reason="emergency stop: this order is partly in the ERP from an earlier attempt. Look at "
+                                 "it there, then press Carry on or Skip this file.")
+            else:
+                self.db.set_file(fid, "ready", reason="emergency stop pressed before Save: nothing was saved")
             self._drop_adapter()
             return True
-        except OrderNotFound as e:                              # this file only: nothing was saved, the batch carries on
-            self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
-            self.db.set_file(fid, "needs_review", reason=f"The ERP did not accept this order: {e}. Nothing was entered. Check that value in the ERP "
-                             "and on this form, then press Approve; or type the order in the ERP yourself and press Skip this file.")
-            self.db.event("warn", f"order not found in the ERP: {e}", fid)
+        except MissingValue as e:                               # found before anything was typed
+            keys = {"season_no": "season", "currency_label": "currency", "del_date": "ship_date"}
+            ex["missing"] = sorted(set(ex.get("missing") or []) | {keys.get(k, k) for k in e.fields})
+            self.db.set_file(fid, "needs_review", extracted_json=json.dumps(ex), reason=f"Nothing was typed: {e}. Type it on this form (or add "
+                             f"it to this buyer's mapping file), then press Approve; or press Skip this file. "
+                             f"{self._saved_note(fid, len(values['lines']))}".strip())
+            self.db.event("warn", str(e), fid)
             return True
-        except Stopped as e:                                     # emergency stop between two lines: the order is partly in the ERP
+        except Stopped as e:                                    # emergency stop between two lines: the order is partly in the ERP
             rec["committed"] = 1
             self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
             self.db.set_file(fid, "needs_review", reason=self._saved_note(fid, len(values["lines"])) +
@@ -1663,7 +1931,15 @@ class Engine:
             return True
         except ERPError as e:
             committed = getattr(e, "committed", False)
-            if isinstance(e, BrowserClosed) and not committed:     # a person closed the window: nothing was saved, nothing is wrong
+            # was a Save of this order pressed, now OR in an earlier attempt? Then it is never typed again by itself.
+            touched = not rehearsal and (bool(committed) or bool(self._line_state(fid)))
+            if isinstance(e, ClaudeWait):                          # not a person's job: tried again by itself when Claude is free
+                self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None),
+                               **{**rec, "committed": int(bool(committed))})
+                self._later(fid, max(e.until - time.time(), 60), str(e))
+                self.db.event("warn", str(e), fid)
+                return True
+            if isinstance(e, BrowserClosed) and not touched:       # a person closed the window: nothing was saved, nothing is wrong
                 self.db.set_file(fid, "ready", reason=None)
                 self._window_closed(fid)
                 return True
@@ -1671,8 +1947,8 @@ class Engine:
                 self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None),
                                **{**rec, "committed": int(bool(committed))})
                 self.db.event("warn", str(e), fid)
-                return self._check_stopped(row, values, first, e, committed)
-            if getattr(e, "stop_batch", False) and not committed:
+                return self._check_stopped(row, values, first, e, touched)
+            if getattr(e, "stop_batch", False) and not touched:
                 self.db.set_file(fid, "ready", reason=None)
                 self.db.event("error", str(e), fid)
                 self._drop_adapter()
@@ -1680,23 +1956,71 @@ class Engine:
                 return True
             rec["committed"] = int(bool(committed) and not rehearsal)
             self.db.insert("entries", message=str(e)[:500], screenshot=getattr(e, "screenshot", None), **rec)
-            if committed:
-                self.db.set_file(fid, "needs_review", reason=f"ERP problem AFTER Save: " + self._saved_note(fid, len(values["lines"])) +
-                                 f"Check the ERP for this order, then approve to enter only what is missing. {e}")
+            where, said = getattr(e, "where", None), getattr(e, "erp_said", None)
+            what = (str(e) if not where or str(e).startswith(where) else f"{where}: {e}").rstrip(". ")
+            if said and said not in what:
+                what += f'. Last message from the ERP: "{said}"'
+            if getattr(e, "claude", None):
+                what += f". Claude says: {e.claude.rstrip('. ')}"
+            twice = self._failed_twice(fid, getattr(e, "sig", None))
+            # a mechanical stop (nothing refused, Claude did not hand it to a person): worth one more look without asking anyone
+            plain = self._autonomous() and not twice and not isinstance(e, BrowserClosed) and not getattr(e, "stop_batch", False) \
+                and not getattr(e, "ask_person", False) and not getattr(e, "claude", None)
+            stuck_for_good = True
+            if touched:
+                if not isinstance(e, BrowserClosed):
+                    self._look_for_order(fid, values)
+                state = self.stage_state(fid)
+                if state["staged"] and state["unsure"]:
+                    todo = (f"Look in the ERP: if {', '.join(state['unsure'])} is there, press 'It was saved in the ERP, carry on'; "
+                            "otherwise press Skip this file.")
+                else:
+                    todo = ("Check the ERP for this order, then press Carry on (approve) to enter only what is missing, "
+                            "or Skip this file.")
+                # every Save went through and was seen; only the final comparison could not be done: one glance, and the others go on
+                unread = str(where or "").startswith("Check after saving") and not state["unsure"] and self._autonomous()
+                if unread:
+                    stuck_for_good, twice = False, False
+                    self.db.set_file(fid, "needs_review", reason="ENTERED IN THE ERP, NOT CHECKED: every step was saved, but the program "
+                                     f"could not read the order back to compare it ({what[:300]}). Look at the order once in the ERP; "
+                                     "if it is right, press Skip this file.")
+                elif plain and state["staged"] and self._first_time(f"autos:{fid}"):      # only where each saved step is known
+                    stuck_for_good = False
+                    self._later(fid, 60, f"{what}. {self._saved_note(fid, len(values['lines']))}".strip(" ."))
+                else:
+                    self.db.set_file(fid, "needs_review", reason=f"ERP problem AFTER Save: {what}. "
+                                     f"{self._saved_note(fid, len(values['lines']))}{todo}")
+            elif isinstance(e, OrderNotFound):                  # this file only: nothing was saved, the batch carries on
+                stuck_for_good = False
+                self.db.set_file(fid, "needs_review", reason=f"The ERP did not accept this order: {what}. Nothing was entered. Check that value "
+                                 "in the ERP and on this form, then press Approve; or type the order in the ERP yourself and press Skip this file.")
             elif getattr(e, "ask_person", False):                      # a pop-up: a person reads it first, nothing is retried by itself
-                self.db.set_file(fid, "needs_review", reason=f"{e}. Nothing was saved. Read the message in the ERP: if it is harmless, press "
+                self.db.set_file(fid, "needs_review", reason=f"{what}. Nothing was saved. Read the message in the ERP: if it is harmless, press "
                                  "Approve to try again; if not, press Skip this file.")
+            elif twice:
+                self.db.set_file(fid, "needs_review", reason=f"{what}. This happened twice in a row, so it is not tried again by itself. Nothing "
+                                 "was saved. Look at the ERP, then press Approve to try again, or Skip this file.")
             elif self.db.one("SELECT COUNT(*) n FROM entries WHERE file_id=? AND ok=0 AND mode=?", (fid, rec["mode"]))["n"] <= 2:
-                # nothing was saved (network blip, slow page): the file goes back to ready and is tried again when the person presses Resume
-                self.db.set_file(fid, "ready", reason="nothing was saved; it will be tried again when you press Resume (details in the Activity log)")
+                # nothing was saved (network blip, slow page): tried again, by itself or when the person presses Resume
+                stuck_for_good = False
+                if self._autonomous():
+                    self._later(fid, 60, f"Nothing was saved ({what[:240]})")
+                else:
+                    self.db.set_file(fid, "ready", reason=f"nothing was saved; it will be tried once more when you press Resume ({what[:240]})")
             else:
                 self.db.set_file(fid, "failed", reason="Nothing was saved, three times. Look at the ERP window for what is wrong, then press Approve to "
-                                 f"try again, or Skip this file. ({str(e)[:240]})")
-            self.db.event("error", f"entry failed: {e}", fid)
+                                 f"try again, or Skip this file. ({what[:240]})")
+            self.db.event("error", f"entry failed: {what}", fid)
             if isinstance(e, BrowserClosed):                    # otherwise the window stays open: closing it would mean signing in again
                 self._drop_adapter()
-            if settings.load()["entry"]["pause_on_failure"]:
-                self._pause(f"{row['name']}: {e}")
+            if twice:                                           # the loop guard: stop the batch, whatever the settings say
+                self._pause(f"{row['name']} stopped twice at the same step. {what}")
+            elif isinstance(e, BrowserClosed) or getattr(e, "stop_batch", False):    # the window or the sign-in: only a person
+                self._pause(f"{row['name']}: {what}")
+            elif stuck_for_good:
+                self._order_stopped(fid, f"{row['name']}: {what}")
+            elif (touched or not isinstance(e, OrderNotFound)) and not self._autonomous():      # (the older behaviour: pause)
+                self._pause(f"{row['name']}: {what}")
             return True
         except Exception as e:                                  # unknown state of the ERP page: assume the worst
             rec["committed"] = int(not rehearsal)
@@ -1705,7 +2029,7 @@ class Engine:
                              reason=f"unexpected error ({type(e).__name__}: {e}); " + ("" if rehearsal else self._saved_note(fid, len(values["lines"])) + "check the ERP before entering it again"))
             self.db.event("error", traceback.format_exc()[-800:], fid)
             self._drop_adapter()
-            self._pause(f"unexpected error on {row['name']}: {e}")
+            self._order_stopped(fid, f"unexpected error on {row['name']}: {e}")
             return True
         finally:
             self.current = None
@@ -1713,10 +2037,21 @@ class Engine:
                 self.adapter.before_save = None
         rec.update(committed=int(bool(res.committed) and not rehearsal), erp_ref=res.erp_ref, typed_json=json.dumps(values), readback_json=json.dumps(res.readback),
                    screenshot=res.screenshot, message=res.message)
+        self.db.kv_set(f"fail_at:{fid}", None)                # it got through: earlier stops no longer count
+        self.db.kv_set(f"stuck:{fid}", None)
+        self.db.kv_set(f"autos:{fid}", None)
+        self.db.kv_set(f"lookups:{fid}", None)
+        self.db.kv_set("erp_open_tries", None)
+        if res.rehearsal or res.ok:
+            self.db.kv_set("stopped_in_a_row", None)
         if res.rehearsal:
             self.db.insert("entries", **{**rec, "ok": 1})
             self.db.set_file(fid, "rehearsed", reason=None)
             self._learn(fid)
+        elif res.ok and res.check:                          # entered; a person glances at it; the batch goes on
+            self.db.insert("entries", **{**rec, "ok": 1})
+            self.db.set_file(fid, "needs_review", reason=f"ENTERED IN THE ERP, CHECK THE RATES (order {res.erp_ref}): {res.check} "
+                             "Correct them in the ERP if needed, then press Skip this file.")
         elif res.ok:
             self.db.insert("entries", **{**rec, "ok": 1})
             self.db.set_file(fid, "entered", reason=f"ERP reference {res.erp_ref}" if res.erp_ref else None)

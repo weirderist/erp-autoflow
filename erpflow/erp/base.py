@@ -22,6 +22,21 @@ class OrderNotFound(ERPError):
     file_only = True
 
 
+class ClaudeWait(StructuralError):
+    """The order stopped and Claude (who looks first) is at its usage limit: the file waits until `until` and is tried again by itself."""
+    until = 0
+
+
+class MissingValue(OrderNotFound):
+    """A value the ERP form needs is empty: found BEFORE anything is typed. `fields` = the template names that are empty."""
+    fields = ()
+
+
+# The steps of a staged order, as a person reads them.
+STAGE_NAMES = {"post": "Order", "style": "Style", "shipment": "Shipment", "rate": "Rate"}
+STAGE_DONE = {"post": "Order created", "style": "Style added", "shipment": "Shipment added", "rate": "Rates added"}
+
+
 class Stopped(ERPError):
     """Emergency stop pressed AFTER some lines of the order were already saved in the ERP: the order is only partly entered."""
     committed = True
@@ -50,6 +65,7 @@ class EntryResult:
     mismatches: list = field(default_factory=list)
     screenshot: str | None = None
     message: str = ""
+    check: str = ""                 # entered, but a person should glance at this (the rates could not be set)
 
 
 class Adapter:

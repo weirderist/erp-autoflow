@@ -42,7 +42,7 @@ def site(root):
     def start(rehearsal=False, files=(("a1.pdf", "acme", 1, 3, False),)):
         cfg = json.loads((paths.CONFIG / "settings.json").read_text())
         cfg.update(port=port, entry={"adapter": "playwright", "rehearsal": rehearsal, "delay_s": 0, "headless": True,
-                                     "pause_after_first_live": False, "browser_channel": "", "step_timeout_ms": 6000})
+                                     "pause_after_first_live": False, "browser_channel": "", "step_timeout_ms": 6000, "pause_on_failure": True})
         (paths.CONFIG / "settings.json").write_text(json.dumps(cfg)); settings._cache.update(mtime=None, value=None, root=None)
         shutil.copy(CODE / "config" / "examples" / "threescreen_like.json", paths.CONFIG / "erp_adapter.json")
         truth = ms.build(paths.INBOX, list(files))

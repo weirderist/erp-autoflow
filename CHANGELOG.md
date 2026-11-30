@@ -1,3 +1,14 @@
+## 0.8.0
+- The program now follows the ERP's real process: after the Style, the shipment is opened from the style's row and one SAVE stores sizes and rates (no separate rate step). The ERP's own Allowance is kept. An office copy of the old step file gets these steps by itself. An order that was saved but cannot be read back is listed for one look and the batch goes on.
+- From a screen recording of the real ERP: extra colours of a style are taken off the form; rates are set before the shipment's one Save; the shipment window is no longer closed by Escape; the FILL button is not used; an order typed by a person with the PO only in the Ref No is not entered a second time; slow pages are waited for. An unchanged older copy of the step file is brought up to date by itself.
+- A new buyer format that reads its sample with no problem is approved automatically. Missing or doubtful information still goes to Needs you.
+- Works on its own: one stuck order no longer stops the batch. Slow pages, an unreachable ERP and Claude's usage limit are waited out, and a half-entered order is continued by itself once. The batch pauses only for two stuck orders in a row, the same step twice, sign-in, a closed window or a record that reads back differently.
+- An order no longer goes round in circles after Style: a half-entered order continues with the next step, and a step that was saved is never typed again.
+- No message after Save is needed: the program looks in the ERP for the order, style, shipment and rates, and says plainly what it could not find.
+- Needs you says which steps are in the ERP and which are not, with "It was saved in the ERP, carry on". The same step failing twice stops the batch.
+- Missing values (Season, Currency, dates and so on) are named before anything is typed. Every ERP message is written in the Activity log.
+- When entry gets stuck, Claude looks at the ERP page first (picture and text, not hidden) and the program may close a harmless message, look again, retry a step that does not save, or find a renamed button. It never saves twice; doubt still goes to Needs you. At Claude's usage limit the order waits.
+
 ## 0.7.0
 - Fewer Claude calls: a saved format that reads a file completely, with a printed total confirming it, is used without asking; Claude is not asked what it cannot change, or twice in vain.
 - The first real order of every format is checked by Claude before each Save; a problem stops it with instructions that stay with the format. Buyer formats shows which are checked.

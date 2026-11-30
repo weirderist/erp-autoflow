@@ -22,6 +22,8 @@ DEFAULTS = {
     "match_one_agent": 0.90,   # below match_auto but at or above this: 1 agent; below: 2 agents
     "cluster_jaccard": 0.55,   # how alike two unknown PDFs must be to count as one new format
     "first_entry_check": True,    # Claude checks the first real order of every format before each Save
+    "claude_stuck_help": True,    # when live entry stops, Claude looks at the ERP page (not masked) before a person is asked
+    "auto_approve_formats": True,  # a new format that reads its sample with no problem at all is used without asking a person
     "autofix": True,          # Claude reads doubtful or incomplete values from the PDF text before a person is asked
     "review_first_n": 0,       # after a format is approved, this many further files are reviewed by a person (0: only new formats and difficult orders reach a person)
     "ocr": {"dpi": 300, "conf_min": 80, "psm": 6, "lang": "eng", "tesseract_cmd": ""},
@@ -44,7 +46,8 @@ DEFAULTS = {
         "headless": False,
         "step_timeout_ms": 15000,
         "pause_after_first_live": True,   # the first real order after the adapter changed is entered ALONE, then the batch pauses so a person can check it in the ERP
-        "pause_on_failure": True,
+        "pause_on_failure": False,        # False: one stuck order never stops the others, and what can safely wait is retried by itself;
+                                           # the batch pauses only for two stuck orders in a row, the same step twice, sign-in or a mismatch
         "adapter_config": "config/erp_adapter.json",
     },
     "harmless_popups": [],     # phrases of ERP messages that are closed with OK even with a danger word (Settings page)

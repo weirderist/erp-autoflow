@@ -21,6 +21,15 @@ Colours (one style row holds several colour rows):  {"do":"expect_colours","tabl
   when the colours the ERP shows for the style are not exactly the colours of the order.
   {"do":"fill_grid","table":"..","by":"colours","values":"sizes|rates","row":1,"first_row":1,"input":"..."}  fills the grid row of EACH colour (found by the colour
   text in its first two cells; with one colour and no such text the row number "row" is used), sizes by header text; per-size rates with values=rates.
+  "check":true compares what the grid shows instead of typing (used in a stage's "verify" steps).
+  {"do":"expect_shown","value":"{style_code}","not_in":"#list"}  the value is visible somewhere (text, a box, a chosen option), outside
+  "not_in"; with "in":"boxes" only inside a text box.
+  "try":[selectors] on a step: what the screen shows (text, hint text) first; the first visible one is used, "selector" is the last resort.
+  "shown_ok":true on select2: nothing to do when a dropdown already shows the value. A stage's "recheck" = how to look afresh later.
+Optional on any step: "label" (what the target is called, for messages: "the Edit button"), "timeout_ms" (optional click/wait, expect_* checks).
+A stage may carry "verify":[steps that only look] and "missing":"plain message": after its Save the stage counts as saved only when those
+steps succeed (repeated for "verify_ms", 8000). A message box after a Save may be absent; if one shows, it must read like "done".
+Away from a Save only danger words stop. Every NEEDED value the steps use must be filled in before anything is typed.
 In rehearsal mode the step marked commit is NOT executed: the form is screenshotted instead and the record is abandoned.
 Templates: {name}  {name|%d/%m/%Y}  {unit_price|.2f}  {env.ERP_USER}  {port}. A name that does not exist is an error (fail closed).
 """
@@ -32,19 +41,89 @@ import re
 import socket
 import time
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from urllib.parse import urlparse
 
-from .. import paths, settings
+from .. import atomic, paths, settings
 from . import autologin
-from .base import BrowserClosed, Aborted, Adapter, EntryResult, ERPError, OrderNotFound, Stopped, StructuralError, compare_values
+from .base import (STAGE_NAMES, BrowserClosed, Aborted, Adapter, CheckStop, ClaudeWait, EntryResult, ERPError, MissingValue, OrderNotFound,
+                   Stopped, StructuralError, compare_values)
 
 log = logging.getLogger("erpflow")
 
 # An ERP message containing one of these is never answered OK ("delet" also matches deleted / deleting). "warning" is deliberately
 # not here: many warnings are harmless.
 DANGER_WORDS = ("error", "delet", "remov", "overwrit", "discard", "fail", "not saved")
+# Directly after a Save click a message is accepted only when it reads like "done" (SAVE_DONE, or the step's "allow" list) and holds
+# none of these words. A refusing or unknown message stops the order. No message at all is fine: the stage's "verify" steps look.
+SAVE_DENY = re.compile(r"\b(not|fail\w*|error\w*|already|duplicat\w*|exist\w*|invalid\w*|cannot|unable|\w+n't)\b", re.I)
+SAVE_DONE = re.compile(r"\b(success\w*|saved|updated|added|inserted|created|loaded|completed|done)\b|has been made", re.I)
 
-STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage", "select2", "popup", "fill_grid", "expect_value", "expect_not_text", "expect_colours"}
+# The values the ERP form must be given, by their name in the steps. Each one the adapter uses must be filled in before anything is typed.
+# (Description and Certification may be empty. Season and Currency too: the ERP fills them from the style, and a step stops the order if
+# it did not.)
+NEEDED = {"buyer_label": "Buyer", "ref_no": "Ref No", "po_number": "Buyer PO number", "order_qty": "Order quantity", "unit_label": "Order Unit",
+          "po_date": "Order Date and Ref Date", "style_option": "Style", "assort_no": "Assortment No", "ship_date": "Ship Date", "destination": "Destination", "load_port": "Load Port", "qty": "Ship Quantity",
+          "allowance": "Allowance", "del_date": "Delivery Date"}
+
+# what the program is doing in a step, for messages a person reads
+VERBS = {"click": "pressing", "press": "pressing the key", "fill": "typing into", "type": "typing into", "select": "choosing in",
+         "select2": "choosing in", "check": "ticking", "wait": "waiting for", "popup": "waiting for the ERP's message",
+         "fill_grid": "filling the size grid", "expect_value": "checking", "expect_text": "checking", "expect_not_text": "checking",
+         "expect_colours": "checking the colours", "expect_shown": "looking for", "expect_row": "looking for the order in the list", "capture": "reading",
+         "goto": "opening the page"}
+ACTIONS = ("goto", "click", "fill", "type", "select", "select2", "check", "press", "fill_grid")
+HEALABLE = ("click", "fill", "type", "select", "check")          # steps whose element Claude may point out again
+# an element that reads like this is never pressed in place of a step that does not save
+SAVING_WORDS = re.compile(r"\b(save|submit|update|delete|remove|confirm|post|approve)\b|^\s*(add|ok)\s*$", re.I)
+# the interactive elements of the page, for the stuck handler. Values of text boxes are not listed; password boxes only as "there is one".
+OUTLINE_JS = r"""() => [...document.querySelectorAll('input,select,textarea,button,a,[role],[onclick],[title]')].map(e => {
+  const t = (e.type || '').toLowerCase(), button = ['button', 'submit', 'reset'].includes(t);
+  const seen = !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length) && getComputedStyle(e).visibility !== 'hidden';
+  const o = {tag: e.tagName.toLowerCase(), id: e.id, name: e.getAttribute('name'), type: t, role: e.getAttribute('role'), title: e.title,
+    text: (button ? e.value : e.tagName === 'INPUT' || e.tagName === 'SELECT' ? '' : e.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 60),
+    placeholder: e.getAttribute('placeholder'), cls: String(e.className || '').slice(0, 60), enabled: !e.disabled, visible: seen};
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== '' && v !== null));
+}).sort((a, b) => b.visible - a.visible).slice(0, 150)"""
+FACTS_JS = r"""e => ({id: e.id || '', title: e.title || '', type: (e.getAttribute('type') || '').toLowerCase(),
+  text: (['INPUT'].includes(e.tagName) ? (['button', 'submit'].includes((e.type || '').toLowerCase()) ? e.value : '') : e.innerText || '').trim().slice(0, 80)})"""
+
+
+class _StageSaved(Exception):
+    """After a stop, the ERP check showed that the stage is saved: the rest of its steps is not needed."""
+
+
+def _words(*things):
+    """'#btnAdd', 'Add', 'button Add' -> {'add'}: what a button is called, without the usual prefixes."""
+    out = set()
+    for t in things:
+        w = re.sub(r"[^a-z]", "", str(t or "").lower())
+        out.add(re.sub(r"^(?:btn|button|cmd|lnk)+", "", w))
+    return out - {""}
+
+
+def _same_button(step, facts):
+    """Is the suggested element the one a person would press for this Save? Same text or same id family as the step's own."""
+    sel = str(step.get("was") or step.get("selector") or "")
+    wanted = _words(step.get("label"), *re.findall(r"#([\w-]+)", sel),
+                    *re.findall(r"""(?:has-text\(|title=|text=)['"]?([^'")\]]+)""", sel))
+    if re.search(r"delete|remove|cancel|close", f"{facts['id']} {facts['text']} {facts['title']}", re.I):
+        return False
+    return bool(wanted & _words(facts["id"], facts["text"]))       # (a tooltip alone, such as a "+" titled Add, is not enough)
+
+STEP_TYPES = {"goto", "click", "fill", "type", "select", "check", "press", "wait", "sleep", "expect_text", "expect_row", "capture", "for_each", "dialog", "stage", "select2", "popup", "fill_grid", "expect_value", "expect_not_text", "expect_colours", "expect_shown"}
+# is the value shown anywhere on the page: in visible text, a text box or the chosen option of a list? (never inside `not_in`)
+SHOWN_JS = r"""([want, skip, boxes]) => {
+  const norm = t => String(t || '').replace(/\s+/g, ' ').toLowerCase(), w = norm(want).trim();
+  const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length) && getComputedStyle(e).visibility !== 'hidden';
+  return [...document.body.querySelectorAll('*')].some(e => {
+    if ((skip && e.closest(skip)) || ['SCRIPT', 'STYLE', 'OPTION'].includes(e.tagName) || !visible(e)) return false;
+    if (boxes && !['INPUT', 'TEXTAREA'].includes(e.tagName)) return false;
+    if (e.tagName === 'SELECT') return [...e.selectedOptions].some(o => norm(o.text).includes(w));
+    if (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA') return !['password', 'hidden'].includes(e.type) && norm(e.value).includes(w);
+    return [...e.childNodes].some(n => n.nodeType === 3 && norm(n.textContent).includes(w));
+  });
+}"""
 _TPL = re.compile(r"\{([A-Za-z_][\w.]*)(?:\|([^}]*))?\}")
 
 
@@ -56,12 +135,87 @@ def _walk_steps(steps):
     for st in steps or []:
         yield st
         yield from _walk_steps(st.get("steps"))
+        yield from _walk_steps(st.get("verify"))
+        yield from _walk_steps(st.get("recheck"))
+
+
+def _save_clicks(stage):
+    return tuple((s.get("selector"), s.get("key")) for s in _walk_steps(stage.get("steps")) if s.get("commit"))
+
+
+def bring_up_to_date(cfg):
+    """A step file made from the first survey of this ERP (same Order Save, no "flow" mark) does not match how the ERP really works after
+    the Style: there the shipment is opened from the style's row and ONE Save stores quantities and rates. Those parts are taken from the
+    shipped example; the company's own Order and Style steps, address and sign-in stay. -> True when it was changed."""
+    if cfg.get("flow") or ("#btnAdd", None) not in _save_clicks_of(cfg):
+        return False
+    shipped = next((c for c in (json.loads(f.read_text(encoding="utf-8")) for f in sorted((paths.CODE_ROOT / "config" / "examples").glob("*.json")))
+                    if c.get("flow") and ("#btnAdd", None) in _save_clicks_of(c)), None)
+    new = shipped and next((s for s in _walk_steps(shipped.get("entry")) if s.get("do") == "stage" and s.get("name") == "shipment"), None)
+    loop = next((s for s in _walk_steps(cfg.get("entry")) if s.get("do") == "for_each"
+                 and any(x.get("name") == "shipment" for x in s.get("steps", []))), None)
+    if not new or not loop:
+        return False
+    loop["steps"] = [new if s.get("name") == "shipment" else s for s in loop["steps"] if s.get("name") != "rate"]
+    ours = {s.get("name"): s for s in _walk_steps(shipped.get("entry")) if s.get("do") == "stage"}
+    remove = next((s.get("remove") for s in _walk_steps(shipped.get("entry")) if s.get("do") == "expect_colours"), None)
+    for s in _walk_steps(cfg.get("entry")):
+        if s.get("do") == "expect_colours" and remove:
+            s.setdefault("remove", remove)
+        if s.get("do") == "stage" and s.get("name") in ("post", "style"):    # today's way of looking at what was saved
+            for key in ("verify", "missing"):
+                s[key] = ours[s["name"]][key]
+    for s in cfg.get("find_order") or []:
+        if s.get("do") == "capture" and "td:nth-child(4)" not in s["selector"]:
+            s["selector"] = shipped["find_order"][-1]["selector"]
+    cfg["readback"], cfg["flow"] = shipped["readback"], shipped["flow"]
+    return True
+
+
+def _save_clicks_of(cfg):
+    return {(s.get("selector"), s.get("key")) for s in _walk_steps(cfg.get("entry")) if s.get("commit")}
+
+
+def borrow_verify(cfg):
+    """A step file copied from an earlier shipped example has no "verify" steps. Take them (they only look, they cannot save) from the
+    shipped example whose stage of the same name presses the same Save button. Returns the stages filled in."""
+    have, done = {}, []
+    for f in sorted((paths.CODE_ROOT / "config" / "examples").glob("*.json")):
+        for s in _walk_steps(json.loads(f.read_text(encoding="utf-8")).get("entry")):
+            if s.get("do") == "stage" and s.get("verify") and _save_clicks(s):
+                have[(s["name"], _save_clicks(s))] = s
+    for s in _walk_steps(cfg.get("entry")):
+        src = s.get("do") == "stage" and not s.get("verify") and have.get((s.get("name"), _save_clicks(s)))
+        if src:
+            s["verify"], s["missing"] = src["verify"], src.get("missing")
+            if src.get("recheck"):
+                s["recheck"] = src["recheck"]
+            done.append(s["name"])
+    return done
+
+
+def _doing(step):
+    """'pressing the Edit button': the step in words. A step may say what its target is called with "label"."""
+    do, sel = step.get("do"), str(step.get("selector") or "")
+    name = step.get("label")
+    if not name:
+        m = re.search(r"title=['\"]?(\w+)|has-text\(['\"]([^'\"]+)|^text=(.+)$", sel)
+        name = f"the {next(g for g in m.groups() if g)} button" if m else sel
+    if do == "capture" and not step.get("label"):
+        name = "the ERP's order number" if step.get("as") == "order_ref" else step.get("as")
+    if do in ("goto", "popup", "fill_grid", "expect_row", "sleep", "dialog"):
+        name = ""
+    if step.get("commit"):
+        return "pressing SAVE" if str(name).casefold() == "save" else f"pressing Save ({name or sel})"
+    return f"{VERBS.get(do, do)} {name}".strip()
 
 
 def adapter_problems(cfg):
     """Mistakes in an adapter file that would make it unsafe. Used when the adapter loads and by the self-check."""
     out = []
     stages = []
+
+    staged = any(st.get("do") == "stage" for st in _walk_steps(cfg.get("entry")))
 
     def walk(steps, where, found):
         for i, st in enumerate(steps or []):
@@ -70,7 +224,23 @@ def adapter_problems(cfg):
             if st.get("commit"):
                 if st.get("do") not in ("click", "press"):
                     out.append(f"{where} step {i + 1}: 'commit' belongs on the Save click or key press, not on a {st.get('do')!r} step")
+                if any(k in st for k in ("optional", "if", "if_empty", "if_visible", "if_hidden")):
+                    out.append(f"{where} step {i + 1}: a Save click may not be optional or conditional (a step of the order would be skipped silently)")
+                if staged and where.startswith("entry") and "/stage" not in where:
+                    out.append(f"{where} step {i + 1}: in an ERP that saves in stages every Save click belongs inside a stage")
                 found.append(1)
+            if st.get("do") == "fill_grid" and ("verify" in where or where.startswith("readback")) and not st.get("check"):
+                out.append(f'{where} step {i + 1}: this part only looks: this fill_grid needs "check": true')
+            if st.get("do") == "stage":
+                inside = list(_walk_steps(st.get("steps")))
+                if not st.get("verify") and any(s.get("commit") for s in inside) and any(s.get("do") == "popup" for s in inside):
+                    out.append(f"stage {st.get('name')!r} needs \"verify\" steps: the ERP may show no message after Save, so the program "
+                               "must be able to look for what was saved")
+                looked = []
+                walk(st.get("verify"), f"{where}/verify", looked)
+                walk(st.get("recheck"), f"{where}/verify", looked)
+                if looked:
+                    out.append(f"stage {st.get('name')!r}: the verify steps only look: none may be marked commit")
             if st.get("do") == "stage" and not st.get("name"):
                 out.append(f"{where} step {i + 1}: a stage needs a name")
             if st.get("do") == "stage":
@@ -96,7 +266,8 @@ def adapter_problems(cfg):
     walk(cfg.get("find_order"), "find_order", fo)
     if fo:
         out.append("find_order only looks: no step in it may be marked commit")
-    if any(st.get("commit") for sec in ("login", "readback") for st in ((cfg.get(sec) or {}).get("steps") or [])):
+    looking = ((cfg.get("login") or {}).get("steps") or []) + ((cfg.get("readback") or {}).get("steps") or [])
+    if any(st.get("commit") for st in _walk_steps(looking)):
         out.append("a login or read-back step is marked commit")
     return out
 
@@ -174,18 +345,35 @@ class PlaywrightAdapter(Adapter):
     name = "playwright"
     supports_check = True          # the first order of a format can be checked before each Save
     before_save = None
+    note = None                    # set by the engine: every ERP message is written to the Activity log
+    last_said = None               # the last ERP message of the order being typed
+    _saving = False                # True from a Save click until the next thing the program does
+    _confirm = None                # (a stage without "verify") called when the ERP answers its last Save without an error
+    _allow = ()                    # the "allow" words of the message step after the last Save
+    on_stuck = None                # set by the engine for live entry: info about a stop -> Claude's answer, or None (a person decides)
+    on_learn = None                # a message Claude called harmless, confirmed by the ERP check
+    tell = None                    # one plain Activity line about what was done with Claude's answer
+    on_healed = None               # a selector was corrected and written to the company's step file
+    check_note = ""                # something a person should glance at in an order that was entered
 
     def __init__(self):
         cfg = settings.load()
         self.entry_cfg = cfg["entry"]
         self.port = cfg["port"]
-        f = settings.resolve(self.entry_cfg["adapter_config"])
+        f = self.file = settings.resolve(self.entry_cfg["adapter_config"])
         if not f.exists():
             raise StructuralError(f"ERP adapter config {f} not found")
         self.cfg = json.loads(f.read_text(encoding="utf-8"))
+        if bring_up_to_date(self.cfg):
+            log.info("step file %s: the shipment and read-back steps are now the program's own (one Save for quantities and rates)", f.name)
+        self.source = json.loads(json.dumps(self.cfg))                  # what a corrected selector is written back into
+        borrowed = borrow_verify(self.cfg)
+        if borrowed:
+            log.info("step file %s has no verify steps for %s: using the program's own", f.name, ", ".join(borrowed))
         bad = adapter_problems(self.cfg)
         if bad:
             raise StructuralError(f"ERP adapter {f.name} is not safe to run: " + "; ".join(bad))
+        self.stage_names = list(dict.fromkeys(s["name"] for s in _walk_steps(self.cfg.get("entry")) if s.get("do") == "stage"))
         self.staged = "post" in json.dumps(self.cfg.get("entry", [])) and any(
             st.get("do") == "stage" for st in _walk_steps(self.cfg.get("entry", [])))
         self.pw = self.ctx = self.page = None
@@ -414,7 +602,10 @@ class PlaywrightAdapter(Adapter):
             try:
                 v = loc.input_value(timeout=1500)
             except Exception:
-                v = loc.inner_text(timeout=1500)
+                try:
+                    v = loc.inner_text(timeout=1500)
+                except Exception:
+                    v = ""                                   # not found: run the step, which then says what it could not find
             if v.strip():
                 return False
         if "if_hidden" in step:                                  # run the step only when this element is NOT on the page
@@ -434,6 +625,7 @@ class PlaywrightAdapter(Adapter):
     def _unknown_message(text):
         e = StructuralError(f'the ERP showed a pop-up the program does not know: "{text[:200]}"')
         e.ask_person = True                              # never typed again by itself
+        e.message_text = text
         return e
 
     def _watch_dialogs(self):
@@ -452,13 +644,18 @@ class PlaywrightAdapter(Adapter):
                 d.accept()
             elif getattr(self, "_practice", False) and d.type != "alert" and re.search(r"save|submit|post|updat|confirm", d.message or "", re.I):
                 d.dismiss()                              # practice mode never agrees to a question that could save
-            elif self._stops(d.message or ""):          # a danger word wins, also over a "dialog" step: never OK
+            elif self._stops(d.message or "", question=d.type != "alert"):   # a danger word wins, also over a "dialog" step: never OK
+                self._heard(d.message or "(empty)")
                 self._dialog, self._expect = d.message or "(empty)", None
                 d.dismiss()                              # stop: nothing is answered, a person reads it
             elif self._expect:                           # a "dialog" step said what to answer
+                self._heard(d.message or "(empty)")
                 action, self._expect = self._expect, None
                 d.accept() if action == "accept" else d.dismiss()
             else:
+                self._heard(d.message or "(empty)")
+                if d.type == "alert":                    # (a question comes BEFORE saving, so it proves nothing)
+                    self._saved_confirmed()
                 d.accept()                               # anything else: OK, the order goes on
         for pg in ctx.pages:
             pg.on("dialog", seen)
@@ -482,16 +679,49 @@ class PlaywrightAdapter(Adapter):
                 continue
         return None
 
-    def _stops(self, text):
-        """The rule for every ERP message: a text with a danger word (DANGER_WORDS, or one the company added on the Settings page) stops
-        the order and waits for a person. Anything else, warnings included, is closed with OK and the order goes on."""
-        said = " ".join(text.split()).casefold()
-        cfg = settings.load()
-        harmless = self.cfg.get("harmless_popups", []) + cfg.get("harmless_popups", [])
-        if any(len(h.strip()) >= 5 and h.strip().casefold() in said for h in harmless):     # shorter phrases would switch every stop off
+    def _stops(self, text, question=False):
+        """The rule for every ERP message. Harmless phrases (Settings page) are always closed with OK. A danger word (DANGER_WORDS, or one
+        added on the Settings page) always stops the order. Directly after a Save, a refusing word (SAVE_DENY) also stops, and so does an
+        unknown message (not SAVE_DONE, not on the step's "allow" list). Elsewhere anything else, warnings included, is closed with OK."""
+        said, known = self._without_harmless(text)
+        if self._danger(said):
+            return True
+        if not self._saving:
             return False
-        words = list(DANGER_WORDS) + [w for w in self.cfg.get("stop_popups", []) + cfg.get("stop_popups", []) if w.strip()]
+        if SAVE_DENY.search(said):
+            return True
+        return not question and not known and not (SAVE_DONE.search(said) or any(a and a in said for a in self._allow))
+
+    def _without_harmless(self, text):
+        """(the message without the harmless phrases of the Settings page, was there one). A harmless phrase excuses only its own words:
+        a danger word elsewhere in the same message still stops."""
+        said, known = " ".join(text.split()).casefold().replace("’", "'"), False
+        for h in self.cfg.get("harmless_popups", []) + settings.load().get("harmless_popups", []):
+            h = " ".join(h.split()).casefold().replace("’", "'")
+            if len(h) >= 5 and h in said:                  # shorter phrases would switch every stop off
+                said, known = said.replace(h, " "), True
+        return said, known
+
+    def _danger(self, said):
+        words = list(DANGER_WORDS) + [w for w in self.cfg.get("stop_popups", []) + settings.load().get("stop_popups", []) if w.strip()]
         return any(w.casefold() in said for w in words)
+
+    def _denied(self, text):
+        """A message that holds a danger or refusing word: nothing and nobody but a person goes past it."""
+        said = self._without_harmless(text)[0]
+        return self._danger(said) or bool(SAVE_DENY.search(said))
+
+    def _heard(self, text):
+        """An ERP message: its exact words go to the Activity log and, if the order stops, onto the Needs-you card."""
+        self.last_said = text[:400]
+        if self.note:
+            self.note(self.last_said)
+
+    def _saved_confirmed(self):
+        """The ERP answered the Save without an error: that stage is saved, whatever happens afterwards."""
+        mark, self._confirm = self._confirm, None
+        if mark:
+            mark()
 
     def _close_ok_boxes(self):
         """Before every ordinary step: a message box on the screen is closed with OK, or, when it has a danger word, stops the order at
@@ -499,37 +729,323 @@ class PlaywrightAdapter(Adapter):
         box = self._message_box()
         if not box:
             return
+        self._heard(box[0])
         if self._stops(box[0]):
             raise self._unknown_message(box[0])
+        self._saved_confirmed()
         self.page.locator(box[1]).first.click()
         self.page.wait_for_timeout(400)
+
+    def _where(self, step, st):
+        """'Shipment stage, pressing the Edit button'"""
+        name = step.get("name") if step.get("do") == "stage" else st.get("stage")
+        head = f"{STAGE_NAMES.get(name, str(name).capitalize())} stage" if name else st.get("part", "Opening the ERP page")
+        return head if step.get("do") == "stage" else f"{head}, {_doing(step)}"
 
     def _steps(self, steps, ctx, st, check_commit=True):
         self._watch_dialogs()
         for i, step in enumerate(steps):
+            try:
+                self._step(i, step, ctx, st, check_commit)
+            except ERPError as e:
+                self._name_place(e, step, st)
+                spare = step.get("rates_part") and check_commit and not st["rehearsal"] and not step.get("commit")                     and not getattr(e, "ask_person", False) and not isinstance(e, (Aborted, BrowserClosed, Stopped, ClaudeWait))
+                try:
+                    if self._can_ask(e, step, st, check_commit) or (spare and self.on_stuck and isinstance(e, OrderNotFound)):
+                        e.asked = True                      # asked once, at the innermost step
+                        if self._recover(e, i, step, ctx, st, check_commit):
+                            continue
+                except (BrowserClosed, ClaudeWait):
+                    raise
+                except ERPError as again:
+                    if not spare or getattr(again, "ask_person", False):
+                        raise
+                    e = again
+                if not spare:
+                    raise e
+                st["skip_rates"] = True                     # the ERP keeps the rates it filled in; the order goes on and is flagged
+                said = f" Claude says: {e.claude}" if getattr(e, "claude", None) else ""
+                self.check_note = f"the rates could not be set, the ERP kept its own ({e}).{said}"[:600]
+                self._say("Rates: " + self.check_note)
+        self._check_dialog()
+
+    def _name_place(self, e, step, st):
+        if not isinstance(e, (Aborted, BrowserClosed)) and not getattr(e, "where", None):       # the innermost step names the place
+            e.where = self._where(step, st)
+            e.sig = f"{e.where}|{step.get('selector') or step.get('table') or ''}"
+            e.erp_said = self.last_said
+
+    # ------------------------------------------------------------ stuck: Claude looks, the program acts
+    def _can_ask(self, e, step, st, check_commit):
+        """Only a stop during live entry. Not: the emergency stop, a closed window, sign-in, the first-order check, a value the ERP
+        does not offer (that is the order's data), the look-ups and the read-back."""
+        return bool(self.on_stuck and check_commit and not st["rehearsal"] and step.get("do") != "for_each"
+                    and not getattr(e, "asked", False) and not getattr(e, "stop_batch", False)
+                    and not isinstance(e, (Aborted, BrowserClosed, CheckStop, ClaudeWait, OrderNotFound, Stopped)))
+
+    def _say(self, text):
+        if self.tell:
+            self.tell(text)
+
+    def _snapshot(self, e, step, stage, message):
+        """What Claude is shown. None = a sign-in page (never sent)."""
+        passwords = self.page.locator("input[type=password]")
+        for i in range(passwords.count()):
+            if passwords.nth(i).is_visible():
+                return None
+        images = []
+        try:
+            tall = self.page.evaluate("document.documentElement.scrollHeight") > 4000      # a very long picture cannot be read
+            images.append(("image/jpeg", self.page.screenshot(type="jpeg", quality=60, full_page=not tall, mask=[passwords], timeout=8000)))
+            box = self._message_box()
+            if box:
+                label = next(sel for sel in (step.get("label_selector"), "#AlertlabelFL") if sel)
+                images.append(("image/png", self.page.locator(label).first.locator("xpath=..").screenshot(timeout=3000)))
+        except Exception as ex:
+            log.warning("no picture of the ERP page for Claude: %s", type(ex).__name__)
+        info = {"stage": STAGE_NAMES.get(stage, stage or "opening the order"), "step": _doing(step),
+                "selector": str(step.get("selector") or step.get("table") or ""), "error": str(e)[:600], "message": message or "",
+                "page_text": self.page.evaluate("document.body.innerText")[:7000], "elements": self.page.evaluate(OUTLINE_JS)}
+        secret = autologin._value("ERP_PASSWORD")
+        if secret:
+            info = json.loads(json.dumps(info).replace(json.dumps(secret)[1:-1], "***"))
+        info["images"] = images
+        return info
+
+    def _recover(self, e, i, step, ctx, st, check_commit):
+        """Asks about this stop and carries out the answer, if it is one of the few allowed things. True = go on with the next step."""
+        stage = step.get("name") if step.get("do") == "stage" else st.get("stage")
+        key = (st.get("line_no") or 0, stage)
+        pressed = key in st.get("pressed", ())
+        try:
+            box = self._message_box()
+            message = getattr(e, "message_text", None) or (box[0] if box else "")
+            if message and self._denied(message):               # a refusing message: only a person
+                return False
+            info = self._snapshot(e, step, stage, message)
+        except Exception as ex:
+            log.warning("the stop could not be looked at: %s", type(ex).__name__)
+            return False
+        if info is None:
+            return False
+        info["stage_key"] = f"{key[0]}:{stage or 'open'}"
+        answer = self.on_stuck(info)                            # may raise ClaudeWait
+        if not answer:
+            return False
+        e.claude = answer["reason"]
+        if answer["saved"] == "unknown" or answer["action"] == "ask_person":
+            return False
+        action, harmless = answer["action"], bool(message) and answer["message_is_harmless"]
+        leaf, commit = step.get("do") not in ("stage", "for_each"), bool(step.get("commit"))
+        shown = STAGE_NAMES.get(stage, stage or "order").lower()
+        try:
+            if action == "retry_step" and answer.get("selector") and getattr(e, "nomatch", False):
+                return self._heal(e, i, step, ctx, st, check_commit, answer["selector"], shown)
+            box = self._message_box()
+            if box and (not harmless or self._denied(box[0])):
+                return False                                    # a message nobody vouches for stays on the screen
+            if action == "retry_step":
+                if not leaf or commit:                          # never anything that saves
+                    return False
+            elif action == "accept_message":
+                if not harmless or (commit and not pressed):
+                    return False
+            elif not pressed:                                   # "check the list" makes sense only after a Save
+                return False
+            if box:
+                self._heard(box[0])
+                self.page.locator(box[1]).first.click()
+                self.page.wait_for_timeout(400)
+            self._dialog = None
+            if pressed and (action != "retry_step" or step.get("do") == "stage"):
+                return self._carry_on_if_seen(e, step, ctx, st, key, message if harmless else "", shown)
+            self._step(i, step, ctx, st, check_commit)          # once, and never a Save
+            self._say(f"Claude: {'the message was harmless, ' if harmless else ''}tried the step again and it worked, carrying on")
+            return True
+        except (_StageSaved, BrowserClosed, ClaudeWait, _Rehearsal):
+            raise
+        except ERPError as again:                               # it stopped again: a person, with what Claude said
+            self._name_place(again, step, st)
+            again.asked, again.claude = True, e.claude
+            raise
+        except Exception as ex:
+            if _closed(ex):
+                raise BrowserClosed("the ERP window was closed")
+            log.warning("Claude's suggestion could not be carried out: %s: %s", type(ex).__name__, ex)
+            return False
+
+    def _carry_on_if_seen(self, e, step, ctx, st, key, harmless_text, shown):
+        """After a Save: only the ERP check decides. Seen there = saved, carry on. Not seen = a person; Save is never pressed again."""
+        stage = st.get("stage_step") or {}
+        if not stage.get("verify"):
+            return False
+        try:
+            self._verify(stage, ctx, st)
+        except BrowserClosed:
+            raise
+        except ERPError:
+            self._say(f"Claude's answer was not enough: the program looked in the ERP and does not see the {shown}. A person decides")
+            return False
+        self._say(f"Claude: {'the message was harmless, ' if harmless_text else ''}the {shown} is in the ERP, carrying on")
+        if harmless_text and self.on_learn:
+            self.on_learn(harmless_text)
+        self._keep_healed(st)
+        if step.get("do") == "stage":
+            if st.get("hook") and key in st.get("stage_intents", ()):
+                st["hook"]("saved", key[0], key[1])
+            return True
+        raise _StageSaved()
+
+    # ------------------------------------------------------------ self-healing selectors
+    def _heal(self, e, i, step, ctx, st, check_commit, suggested, shown):
+        """The step's selector found nothing and Claude points at an element. It is used only when it is exactly one visible element
+        (inside the same order row, if the step was tied to one); a Save only when it is plainly the same button, and then it counts
+        only once the ERP check sees the result."""
+        selector = suggested if "visible=true" in suggested else f"{suggested} >> visible=true"
+        usable = step.get("do") in HEALABLE and "{" not in suggested
+        found = usable and self._loc(selector, ctx, step.get("in_row"), step.get("in_row_contains", False))
+        if not usable or found.count() != 1:
+            self._say(f"Claude pointed at {suggested!r}, which is not exactly one visible element: not used")
+            return False
+        element = found.first
+        facts = element.evaluate(FACTS_JS)
+        if step.get("commit"):
+            if not (st.get("stage_step") or {}).get("verify") or not _same_button(step, facts):
+                self._say(f"Claude pointed at {suggested!r} for Save, which is not plainly the same button: not used. A person decides")
+                return False
+        else:
+            own = str(step.get("was") or step.get("selector"))
+            names_a_save = (SAVING_WORDS.search(facts["text"] or facts["title"]) or SAVING_WORDS.search(f"{facts['text']} {facts['title']}")
+                            or _words(facts["id"]) & {"save", "submit", "update", "delete", "remove", "confirm", "post", "approve", "add"})
+            meant = SAVING_WORDS.search(f"{own} {step.get('label', '')}")
+            if facts["type"] == "submit" or (names_a_save and not meant) or self._is_a_save_button(element, ctx):
+                self._say(f"Claude pointed at {suggested!r}, which looks like a Save button: not used. A person decides")
+                return False
+        original = step.get("was") or step["selector"]
+        healed = {**step, "selector": selector, "was": original}
+        change = (f"{(st.get('stage') or '') if step.get('commit') else ''}|{original}", selector)
+        if step.get("commit"):
+            st.setdefault("heal", []).append(change)             # kept only once the ERP check has seen what was saved
+        self._say(f"Claude found the {shown} step's element again ({original} is now {suggested}): trying it")
+        self._step(i, healed, ctx, st, check_commit)
+        if not step.get("commit"):
+            self._keep_selector(*change)
+        return True
+
+    def _is_a_save_button(self, element, ctx):
+        handle = element.element_handle()
+        for s in _walk_steps(self.cfg.get("entry")):
+            if not s.get("commit") or not s.get("selector"):
+                continue
+            for other in self.page.locator(render(s["selector"], ctx, allow_missing=True)).element_handles():
+                if handle.evaluate("(a, b) => a === b", other):
+                    return True
+        return False
+
+    def _keep_healed(self, st):
+        for change in st.pop("heal", []):
+            self._keep_selector(*change)
+
+    def _keep_selector(self, scoped, selector):
+        """Written into this company's own step file (site/, never committed) and used from now on: the same problem is fixed once."""
+        self.cfg.setdefault("selector_overrides", {})[scoped] = selector
+        own = paths.SITE / Path(self.entry_cfg["adapter_config"]).name
+        try:
+            data = self.source
+            data.setdefault("selector_overrides", {})[scoped] = selector
+            paths.SITE.mkdir(parents=True, exist_ok=True)
+            atomic.write_text(own, json.dumps(data, indent=1, ensure_ascii=False))
+            stage, original = scoped.split("|", 1)
+            what = f"the {STAGE_NAMES.get(stage, stage)} Save button" if stage else "the element"
+            self._say(f"saved for the next orders: {what} {original} is now {selector.replace(' >> visible=true', '')} (in site/{own.name})")
+            if self.on_healed:
+                self.on_healed()
+        except (OSError, ValueError) as e:
+            log.warning("the new selector could not be written to %s: %s", own, e)
+
+    def _can_press(self, step, ctx, st):
+        """Before a Save is written down as pressed: can the button be pressed at all? A missing or covered button stops here, with
+        nothing marked, so it is never mistaken for 'maybe saved'."""
+        loc = self._loc(step["selector"], ctx, step.get("in_row"), step.get("in_row_contains", False)).first
+        for again in (False, True):
+            try:
+                loc.click(trial=True)
+                return
+            except Exception as e:
+                if _closed(e):
+                    raise BrowserClosed("the ERP window was closed")
+                self._check_dialog()
+                if again or not self._message_box():
+                    err = StructuralError(f"{self._where(step, st)}, did not find it ({step['selector']}). Save was NOT pressed.")
+                    err.nomatch = self._matches(step, ctx) == 0
+                    raise err from None
+                self._close_ok_boxes()                       # a harmless message was in the way: OK, then look once more
+
+    def _verify(self, stage, ctx, st):
+        """After a Save the ERP may say nothing: look for what was saved. The look-up (it only reads) is repeated for verify_ms."""
+        name = STAGE_NAMES.get(stage["name"], stage["name"].capitalize())
+        looking = {**st, "stage": None, "verify": None, "abort": None, "part": f"{name} stage, looking for it in the ERP"}
+        self._saving, self._confirm = False, None
+        end = time.monotonic() + stage.get("verify_ms", 8000) / 1000      # pages load at their own pace (normal step timeout)
+        while True:
+            try:
+                return self._steps(stage["verify"], ctx, looking, check_commit=False)
+            except BrowserClosed:
+                raise
+            except ERPError as e:
+                if getattr(e, "ask_person", False):          # the ERP said something that stops the order
+                    raise
+                if time.monotonic() < end:
+                    self.page.wait_for_timeout(500)
+                    continue
+                missing = stage.get("missing") or f"The {name.lower()} was not found in the ERP after pressing Save"
+                err = StructuralError(f"{name} stage: {missing} ({e})")
+                err.where, err.sig, err.erp_said = f"{name} stage", f"{name}|verify", self.last_said
+                raise err from None
+
+    def _step(self, i, step, ctx, st, check_commit):
+            swap = "selector" in step and "was" not in step and self.cfg.get("selector_overrides", {}).get(
+                f"{(st.get('stage') or '') if step.get('commit') else ''}|{step['selector']}")      # a Save button: per stage only
+            if swap:                                         # an element found again earlier (see _keep_selector)
+                step = {**step, "selector": swap, "was": step["selector"]}
             self._check_dialog()
             if step.get("do") != "popup":                    # a "popup" step reads its own expected message
                 self._close_ok_boxes()
             if "if" in step and not render(step["if"], ctx).strip():     # a mistyped field name is an error, never a silent skip
-                continue
+                return
+            if step.get("rates_part") and st.get("skip_rates"):
+                return
             if st["abort"] is not None and st["abort"].is_set() and not st["committed"]:
                 raise Aborted()
             if not self._cond(step, ctx):
-                continue
+                return
             do = step["do"]
+            if step.get("try"):
+                step = self._first_present(step, ctx)
+            if do in ACTIONS:                                # the program moves on: the answer to the last Save has been dealt with
+                self._saving, self._confirm, self._allow = False, None, ()
             if step.get("commit") and check_commit:
                 if st["rehearsal"]:
                     raise _Rehearsal()
+                if do == "click":
+                    self._can_press(step, ctx, st)
                 if self.before_save:                             # first order of a format: it must be approved before this click
                     self.before_save({"stage": st.get("stage"), "line": st.get("line_no"), "form": self._form_text()})
+                n0, stage = st.get("line_no") or 0, st.get("stage")
+                if stage:
+                    st.setdefault("pressed", set()).add((n0, stage))
+                    st["left"] = st.get("left", 1) - 1
                 if st.get("hook"):
-                    n0 = st.get("line_no") or 0
-                    st["hook"]("intent", n0, st.get("stage"))           # written to the database BEFORE the Save click: a power cut right now is detectable
-                    if st.get("stage"):
-                        st.setdefault("stage_intents", set()).add((n0, st["stage"]))
+                    st["hook"]("intent", n0, stage)           # written to the database BEFORE the Save click: a power cut right now is detectable
+                    if stage:
+                        st.setdefault("stage_intents", set()).add((n0, stage))
+                        if st["left"] <= 0 and not st.get("verify"):       # no way to look: the ERP's "done" settles it
+                            hook = st["hook"]
+                            self._confirm = lambda: hook("saved", n0, stage)
                     else:
                         st.setdefault("intents", set()).add(n0)
                 st["committed"] = True
+                self._saving = True
             try:
                 if do == "for_each":
                     over = step["over"]
@@ -539,6 +1055,8 @@ class PlaywrightAdapter(Adapter):
                         sub = dict(ctx)
                         if over == "lines":
                             if n in st.get("skip", ()):
+                                if st.get("hook"):
+                                    st["hook"]("skipped", n)              # said out loud: nothing is skipped silently
                                 continue                                  # this line is already saved in the ERP
                             if st["abort"] is not None and st["abort"].is_set() and st["committed"]:
                                 raise Stopped(f"emergency stop: lines before line {n} are already saved in the ERP, the order is only partly entered")
@@ -555,14 +1073,25 @@ class PlaywrightAdapter(Adapter):
                 elif do == "stage":
                     key = (st.get("line_no") or 0, step["name"])
                     if key in st.get("skip_stages", ()):
-                        continue                                          # this stage is already saved in the ERP
+                        if st.get("hook"):
+                            st["hook"]("skipped", key[0], step["name"])
+                        return                                            # this stage is already saved in the ERP
                     if st["abort"] is not None and st["abort"].is_set() and st["committed"]:
                         raise Stopped(f"emergency stop: stage {step['name']!r} of line {key[0]} was not started; what is saved so far stays in the ERP")
-                    st["stage"] = step["name"]
+                    saves = sum(1 for s in _walk_steps(step["steps"]) if s.get("commit"))
+                    st["stage"], st["left"], st["verify"], st["stage_step"] = step["name"], saves, step.get("verify"), step
+                    seen = False
                     try:
                         self._steps(step["steps"], ctx, st, check_commit)
+                    except _StageSaved:
+                        seen = True                                       # a stop, then the ERP check saw it: nothing left to do
                     finally:
                         st["stage"] = None
+                    if saves and check_commit and not st["rehearsal"] and key not in st.get("pressed", ()):
+                        raise StructuralError(f"the {STAGE_NAMES.get(step['name'], step['name'])} stage ended without pressing its Save button")
+                    if step.get("verify") and key in st.get("pressed", ()) and not seen:
+                        self._verify(step, ctx, st)                       # saved only once it can be SEEN in the ERP
+                        self._keep_healed(st)
                     if st.get("hook") and key in st.get("stage_intents", ()):
                         st["hook"]("saved", key[0], step["name"])
                 elif do == "goto":
@@ -571,9 +1100,9 @@ class PlaywrightAdapter(Adapter):
                     loc = self._loc(step["selector"], ctx, step.get("in_row"), step.get("in_row_contains", False)).first
                     if step.get("optional"):
                         try:
-                            loc.wait_for(state="visible", timeout=1500)
+                            loc.wait_for(state="visible", timeout=step.get("timeout_ms", 1500))
                         except Exception:
-                            continue
+                            return
                     loc.click()
                 elif do == "fill":
                     loc = self._loc(step["selector"], ctx, step.get("in_row"), step.get("in_row_contains", False))
@@ -613,18 +1142,22 @@ class PlaywrightAdapter(Adapter):
                     want = render(step["contains"], ctx)
                     if want.casefold() not in txt.casefold():
                         raise StructuralError(f"expected {want!r} in {step['selector']}, found {txt[:80]!r}")
-                elif do == "expect_not_text":
-                    txt = self._loc(step["selector"], ctx).first.inner_text()
+                elif do == "expect_not_text":                            # also waits: the ERP fills these boxes a moment later
                     bad = render(step["contains"], ctx)
-                    if bad.casefold() in txt.casefold():
-                        raise StructuralError(step.get("message") or f"{step['selector']} still shows {txt[:80]!r}: the ERP did not fill it, a person must")
+
+                    def filled():
+                        txt = " ".join(self._loc(step["selector"], ctx).first.inner_text().split())
+                        if not txt or bad.casefold() in txt.casefold():
+                            raise StructuralError(step.get("message") or
+                                                  f"{step['selector']} still shows {txt[:80]!r}: the ERP did not fill it, a person must")
+                    self._until(filled, step)
                 elif do == "capture":
                     cap = self._loc(step["selector"], ctx)
                     if step.get("optional"):                              # absent = "not there", e.g. a search that finds no order
                         try:
                             cap.first.wait_for(state="visible", timeout=step.get("timeout_ms", 2500))
                         except Exception:
-                            continue
+                            return
                     if step.get("unique") and cap.count() > 1:
                         raise StructuralError(f"capture {step['as']}: {cap.count()} rows match, expected exactly one")
                     v = self._read(cap.first if step.get("optional") else cap, step.get("attr", "text"))
@@ -644,33 +1177,100 @@ class PlaywrightAdapter(Adapter):
                 elif do == "fill_grid":
                     self._fill_grid(step, ctx)
                 elif do == "expect_colours":
-                    self._expect_colours(step, ctx)
+                    if step.get("remove"):
+                        self._remove_extra_colours(step, ctx)
+                    self._until(lambda: self._expect_colours(step, ctx), step)
+                elif do == "expect_shown":
+                    want = render(step["value"], ctx).strip()
+
+                    def shown():
+                        if not want or not self.page.evaluate(SHOWN_JS, [want, step.get("not_in"), step.get("in") == "boxes"]):
+                            raise StructuralError(f"{want!r} is not shown on the page")
+                    self._until(shown, step)
                 elif do == "expect_value":
-                    got = self._loc(step["selector"], ctx).first.input_value().strip()
                     want = render(step["equals"], ctx).strip()
-                    if not self._same_text(got, want, step.get("numeric", False)):
-                        raise StructuralError(f"{step['selector']}: the ERP shows {got!r}, the order says {want!r}")
+
+                    def same():
+                        got = self._loc(step["selector"], ctx).first.input_value().strip()
+                        if not self._same_text(got, want, step.get("numeric", False)):
+                            raise StructuralError(f"{step['selector']}: the ERP shows {got!r}, the order says {want!r}")
+                    self._until(same, step)
                 else:
                     raise StructuralError(f"unknown step type {do!r}")
-            except (Aborted, _Rehearsal, ERPError):
+            except (Aborted, _Rehearsal, _StageSaved, ERPError):
                 raise
             except Exception as e:
                 if _closed(e):
                     raise BrowserClosed("the ERP window was closed")
                 self._check_dialog()
                 box = self._message_box()                    # a message box nobody expected blocks the step: say so, never retry into it
-                if (box and not self._stops(box[0]) and not step.get("commit") and not step.get("_again")
+                if box:
+                    self._heard(box[0])
+                if (box and not self._stops(box[0]) and not step.get("commit") and step.get("_again", 0) < 3
                         and do in ("click", "fill", "type", "select", "check", "wait", "select2")):    # it popped up DURING the step: a click that timed out never reached the page
                     self.page.locator(box[1]).first.click()
-                    self._steps([{**step, "_again": True}], ctx, st, check_commit)                    # once; never a Save
-                    continue
+                    self._steps([{**step, "_again": step.get("_again", 0) + 1}], ctx, st, check_commit)     # never a Save
+                    return
                 if box:
                     raise self._unknown_message(box[0])
-                secret = autologin._value("ERP_PASSWORD")
-                said = str(e).replace(secret, "***") if secret else str(e)
-                raise StructuralError(f"step {i + 1} ({do} {step.get('selector', step.get('url', ''))}): {type(e).__name__}: {said[:200]}") from None
+                err = StructuralError(self._failure(step, ctx, st, e))
+                err.nomatch = self._matches(step, ctx) == 0
+                raise err from None
 
-        self._check_dialog()
+    def _failure(self, step, ctx, st, e):
+        """'Shipment stage, pressing the Edit button, did not find it (button[title=Edit])'"""
+        sel = step.get("selector") or (f"{step['table']} {step.get('input', 'input')}" if step.get("table") else "")
+        if "Timeout" in type(e).__name__ and sel:
+            there = self._matches(step, ctx)
+            what = "it is on the page but could not be used (hidden, covered or switched off)" if there else "did not find it"
+        else:
+            secret = autologin._value("ERP_PASSWORD")
+            said = str(e).replace(secret, "***") if secret else str(e)
+            what = f"it did not work ({type(e).__name__}: {said[:200]})"
+        shown = render(sel or step.get("url") or "", {**self._base(), **ctx}, allow_missing=True)
+        return f"{self._where(step, st)}, {what}" + (f" ({shown})" if shown else "")
+
+    def _first_present(self, step, ctx):
+        """"try": [selectors] = ways to find the same thing (what the screen shows first, internal names after). The first one that is
+        visible is used; if none shows up in time, the step's own selector stays and fails with its name."""
+        key = "table" if step["do"] == "fill_grid" else "selector"
+        ways = list(step["try"]) + ([step[key]] if step.get(key) else [])
+        end = time.monotonic() + (step.get("timeout_ms", 1500) if step.get("optional") else self.timeout) / 1000
+        while True:
+            for sel in ways:
+                try:
+                    found = self._loc(sel, ctx, step.get("in_row"), step.get("in_row_contains", False))
+                    if found.count() and found.first.is_visible():
+                        return {**step, key: sel, "was": step.get("was") or step.get(key), "try": None}
+                except Exception as e:
+                    if _closed(e):
+                        raise BrowserClosed("the ERP window was closed")
+            if time.monotonic() > end:
+                return {**step, "try": None}
+            self._check_dialog()
+            self._close_ok_boxes()
+            self.page.wait_for_timeout(250)
+
+    def _matches(self, step, ctx):
+        """How many elements the step's selector finds (None = the step has none, or it cannot be asked)."""
+        sel = step.get("selector") or (f"{step['table']} {step.get('input', 'input')}" if step.get("table") else "")
+        if not sel:
+            return None
+        try:
+            return self._loc(sel, ctx, step.get("in_row"), step.get("in_row_contains", False)).count()
+        except Exception:
+            return None
+
+    def _until(self, check, step):
+        """Try a check again for a few seconds (the page is still filling itself in); the last failure is the answer."""
+        end = time.monotonic() + step.get("timeout_ms", 5000) / 1000
+        while True:
+            try:
+                return check()
+            except Exception:
+                if time.monotonic() > end:
+                    raise
+                self.page.wait_for_timeout(250)
 
     @staticmethod
     def _same_text(a, b, numeric=False):
@@ -689,6 +1289,10 @@ class PlaywrightAdapter(Adapter):
         if not want:
             raise StructuralError(f"dropdown {sel}: nothing to choose (the value is empty)")
         pg = self.page
+        if step.get("shown_ok"):          # the ERP fills this box in itself (Destination, Port): already right = nothing to do
+            exact = re.compile(r"^\W*" + re.escape(want) + r"\s*$", re.I)
+            if pg.locator(".select2-selection:visible").filter(has_text=exact).count():
+                return
         alts = [render(a, ctx, allow_missing=True).strip() for a in step.get("alt", [])]
         tries = [want] + [a for a in alts if a and a != want]
         for n, w in enumerate(tries):
@@ -715,22 +1319,29 @@ class PlaywrightAdapter(Adapter):
             raise StructuralError(f"dropdown {sel}: shows {shown!r} after choosing {want!r}")
 
     def _popup(self, step, ctx):
-        """The ERP's message box. A text with a danger word stops the order with the text shown; any other text is closed with OK and
-        the order goes on. "allow" is no longer a stop: it only documents what the step expects."""
+        """The ERP's message box, judged by _stops(). After a Save there may be none at all (the stage's "verify" steps then look).
+        Away from a Save "allow" only documents what the step expects; after a Save it also says which messages mean "done"."""
         label = step.get("label_selector", "#AlertlabelFL")
         ok = step.get("ok_selector", "#btnOkR")
+        saving = self._saving
         try:
-            self.page.locator(label).first.wait_for(state="visible", timeout=step.get("timeout_ms", 6000 if not step.get("optional") else 1500))
-        except Exception:
-            if step.get("optional"):
+            self.page.locator(label).first.wait_for(
+                state="visible", timeout=step.get("timeout_ms", 4000 if saving else 6000 if not step.get("optional") else 1500))
+        except Exception as e:
+            if _closed(e):
+                raise BrowserClosed("the ERP window was closed")
+            if step.get("optional") or saving:               # no message after a Save is never an error: some Saves just close the form
                 return
             raise StructuralError("the ERP showed no message after the step, but one was expected")
         text = " ".join(self.page.locator(label).first.inner_text().split())
-        if self._stops(text):                             # a danger word: a person decides
-            raise self._unknown_message(text)
+        self._heard(text)
         expected = [render(a, ctx).casefold() for a in step.get("allow", [])]
-        if expected and not any(a in text.casefold() for a in expected):
+        self._allow = expected
+        if self._stops(text):                             # a danger word (after Save also a refusing or unknown message): a person decides
+            raise self._unknown_message(text)
+        if expected and not saving and not any(a in text.casefold() for a in expected):
             self.odd_answers = getattr(self, "odd_answers", []) + [text[:200]]      # kept in the result, so a person can see it
+        self._saved_confirmed()                           # right after a Save this is the ERP saying "done"
         self.page.locator(ok).first.click()               # anything else: OK, and the order goes on
         self.page.locator(label).first.wait_for(state="hidden", timeout=4000)
 
@@ -751,9 +1362,10 @@ class PlaywrightAdapter(Adapter):
         row of every colour of the order (found by the colour text; never by position when there are several colours)."""
         pg = self.page
         tbl = pg.locator(render(step["table"], ctx)).first
+        inp = step.get("input", "input")
+        tbl.locator(inp).first.wait_for(state="visible")          # the grid is drawn a moment after the button that opens it
         rows = tbl.locator("tr")
         heads = [" ".join(t.split()) for t in rows.nth(step.get("header_row", 0)).locator("th,td").all_inner_texts()]
-        inp = step.get("input", "input")
         if step.get("by") != "colours":
             if "value" in step:
                 v = render(step["value"], ctx)
@@ -785,6 +1397,15 @@ class PlaywrightAdapter(Adapter):
         for i, lab in labels:
             if lab and i not in used:
                 raise OrderNotFound(f"the ERP grid has a colour row ({lab[0]!r}) that the order does not have")
+        if step.get("values") == "rates" and not step.get("check"):       # never type rates into the quantity boxes
+            for (idx, _), c in zip(plan, colours):
+                cells, same = rows.nth(idx).locator("td"), []
+                for n, q in c["sizes"].items():
+                    col = [i for i, h in enumerate(heads) if h.casefold() == " ".join(str(n).split()).casefold()]
+                    if q and len(col) == 1:
+                        same.append(self._same_text(cells.nth(col[0]).locator(inp).first.input_value().strip(), str(int(q)), True))
+                if same and all(same):
+                    raise StructuralError("the grid still shows the quantities: the RATE view did not open")
         for idx, want in plan:
             self._fill_row(rows.nth(idx).locator("td"), heads, want, inp, step)
 
@@ -797,7 +1418,7 @@ class PlaywrightAdapter(Adapter):
             if len(idx) != 1:
                 raise OrderNotFound(f"size {n!r} is not a column of the ERP grid (columns: {[h for h in heads if h]})")
             pos[n] = idx[0]
-        for n, i in pos.items():
+        for n, i in pos.items() if not step.get("check") else ():        # "check": true only compares what the ERP shows
             box = cells.nth(i).locator(inp).first
             box.fill(want[n])
             if step.get("then_press"):
@@ -815,8 +1436,8 @@ class PlaywrightAdapter(Adapter):
             if not self._same_text(got, want[n], True):
                 raise StructuralError(f"size {n}: typed {want[n]} but the grid shows {got!r}")
 
-    def _expect_colours(self, step, ctx):
-        """The colours the ERP shows for the chosen style must be exactly the order's colours (the style master decides them)."""
+    def _colour_rows(self, step, ctx):
+        """([(row index, colour shown)], the rows, the order's colours) of the style's colour table."""
         pg = self.page
         rows = pg.locator(render(step["table"], ctx) + " tr")
         heads = [" ".join(t.split()) for t in rows.first.locator("th,td").all_inner_texts()]
@@ -833,10 +1454,35 @@ class PlaywrightAdapter(Adapter):
                 except Exception:
                     t = ""
             if t:
-                have.append(t)
+                have.append((i, t))
         want = [c["name"] for c in (ctx.get("colours") or [{"name": ctx.get("colour") or ""}]) if c.get("name")]
+        return have, rows, want
+
+    def _expect_colours(self, step, ctx):
+        """The colours the ERP shows for the chosen style must be exactly the order's colours (the style master decides them)."""
+        have, _, want = self._colour_rows(step, ctx)
+        have = [t for _, t in have]
         if sorted(map(self._squeeze, have)) != sorted(map(self._squeeze, want)):
             raise OrderNotFound(f"the colours of this style in the ERP {have} are not the colours of the order {want}: a person decides")
+
+    def _remove_extra_colours(self, step, ctx):
+        """The style master lists colours this order does not have: their rows are taken out of the form (nothing is saved yet), as a
+        person does. Only when every colour of the order is there; otherwise nothing is touched and the check below stops the order."""
+        def all_there():
+            have, rows, want = self._colour_rows(step, ctx)
+            shown = {self._squeeze(t) for _, t in have}
+            if not want or not {self._squeeze(w) for w in want} <= shown:
+                raise OrderNotFound(f"the colours of the order {want} are not all in the ERP's list {[t for _, t in have]}: a person decides")
+            wanted = {self._squeeze(w) for w in want}
+            return [(i, t) for i, t in have if self._squeeze(t) not in wanted], rows
+        extra, rows = self._until(all_there, step)
+        for i, name in reversed(extra):                    # from the bottom, so the row numbers above stay right
+            rows.nth(i).locator(step["remove"]).last.click()
+            self.page.wait_for_timeout(500)
+            self._check_dialog()
+            self._close_ok_boxes()
+        if extra:
+            self._say("Colours this order does not have were taken off the style form: " + ", ".join(t for _, t in extra))
 
     @staticmethod
     def _read(loc, attr):
@@ -847,17 +1493,37 @@ class PlaywrightAdapter(Adapter):
         return loc.get_attribute(attr) or ""
 
     # ------------------------------------------------------------ one record
-    def _readback(self, ctx):
+    def _readback(self, ctx, final=False):
         rb = self.cfg.get("readback")
         if not rb:
             return {}
-        self._steps(rb.get("steps", []), ctx, {"rehearsal": False, "committed": True, "abort": None, "vars": {}}, check_commit=False)
+        self._steps(rb.get("steps", []), ctx, {"rehearsal": False, "committed": True, "abort": None, "vars": {}, "part": "Check after saving"},
+                    check_commit=False)
+        try:
+            out = self._read_values(rb, ctx)
+            sizes = (rb.get("lines") or {}).get("sizes")
+            if final and sizes and not any(r.get("sizes") for r in out.get("lines", [])):      # nothing to compare is not "different"
+                e = StructuralError("Check after saving, the ERP's size list could not be read")
+                e.where = e.sig = "Check after saving, reading what the ERP shows"
+                raise e
+            return out
+        except ERPError:
+            raise
+        except Exception as e:
+            if _closed(e):
+                raise BrowserClosed("the ERP window was closed")
+            err = StructuralError(f"Check after saving, reading what the ERP shows did not work ({type(e).__name__}: {str(e)[:200]})")
+            err.where = err.sig = "Check after saving, reading what the ERP shows"
+            raise err from None
+
+    def _read_values(self, rb, ctx):
         out = {"header": {}}
         for name, spec in rb.get("header", {}).items():
             out["header"][name] = self._read(self._loc(spec["selector"], ctx), spec.get("attr", "text")).strip()
         ls = rb.get("lines")
         if ls:
-            rows = self.page.locator(ls["row_selector"])
+            ways = ls["row_selector"] if isinstance(ls["row_selector"], list) else [ls["row_selector"]]
+            rows = next((r for r in (self.page.locator(w) for w in ways) if r.count()), self.page.locator(ways[0]))
             out["lines"] = []
             for i in range(rows.count()):
                 row, rec = rows.nth(i), {}
@@ -898,9 +1564,29 @@ class PlaywrightAdapter(Adapter):
         except OSError:
             return False
 
+    def stage_saved(self, values, known, line_no, stage_name):
+        """Is this stage visible in the ERP, looked up afresh? ("recheck" steps, or "verify"; they only look.) False = not seen, or no way."""
+        stage = next((s for s in _walk_steps(self.cfg.get("entry")) if s.get("do") == "stage" and s.get("name") == stage_name), None)
+        if not stage or not (stage.get("recheck") or stage.get("verify")):
+            return False
+        stage = {**stage, "verify": stage.get("recheck") or stage["verify"]}
+        self.last_said, self._saving, self._confirm = None, False, None
+        self._ensure_open()
+        ctx = {**self._base(), **values["header"], **(known or {}), "lines": values["lines"]}
+        if line_no:
+            ctx.update({k: v for k, v in values["lines"][line_no - 1].items() if not k.startswith("_")}, line_no=line_no)
+        st = {"rehearsal": False, "committed": True, "abort": None, "vars": {}, "line_no": line_no or None}
+        try:
+            self._verify(stage, ctx, st)
+        except BrowserClosed:
+            raise
+        except ERPError:
+            return False
+        return True
+
     def find_order(self, values):
         """Looks the purchase order up in the ERP (read-only). None = the adapter has no such steps or the ERP could not be asked."""
-        self.last_find_error = ""
+        self.last_find_error, self.last_said, self._saving, self._confirm = "", None, False, None
         if not self.cfg.get("find_order"):
             return None
         try:
@@ -914,7 +1600,7 @@ class PlaywrightAdapter(Adapter):
         ctx.update(values["header"])
         ctx["lines"] = values["lines"]
         st = {"rehearsal": False, "committed": True, "abort": None, "vars": {}, "hook": None, "skip": set(), "line_no": None, "intents": set(),
-              "skip_stages": set(), "stage": None, "stage_intents": set()}
+              "skip_stages": set(), "stage": None, "stage_intents": set(), "part": "Looking for the order in the ERP"}
         try:
             self._steps(self.cfg["find_order"], ctx, st, check_commit=False)
         except BrowserClosed:
@@ -944,8 +1630,41 @@ class PlaywrightAdapter(Adapter):
         except ERPError:
             return None
 
+    def missing_values(self, values):
+        """[(name in the steps, plain name)] of every value this adapter would type that is empty or not a date."""
+        used = {}
+        for m in _TPL.finditer(json.dumps([self.cfg.get("open_new"), self.cfg.get("entry")])):
+            used[m.group(1)] = used.get(m.group(1)) or str(m.group(2) or "").startswith("%")
+        grids = {s.get("values", "sizes") for s in _walk_steps(self.cfg.get("entry")) if s.get("do") == "fill_grid"}
+        bad = {}
+        for line in values["lines"] or [{}]:
+            row = {**values["header"], **line}
+            for name, plain in NEEDED.items():
+                if name not in used:
+                    continue
+                v = str("" if row.get(name) is None else row[name]).strip()
+                if not v:
+                    bad[name] = plain
+                elif used[name]:
+                    try:
+                        dt.date.fromisoformat(v)
+                    except ValueError:
+                        bad[name] = f"{plain} ('{v[:20]}' is not a date)"
+            colours = line.get("colours") or [{"sizes": line.get("sizes"), "rates": None}]
+            if grids and not all(c.get("sizes") for c in colours):
+                bad["sizes"] = "Size quantities"
+            if "rates" in grids and any((c.get("rates") or {}).get(n, row.get("rate")) in (None, "") for c in colours for n in (c.get("sizes") or {})):
+                bad["unit_price"] = "Rate (unit price)"
+        return list(bad.items())
+
     def enter(self, values, rehearsal, abort, tag, skip_lines=(), hook=None, skip_stages=(), known=None):
         self._practice, self.odd_answers = bool(rehearsal), []
+        self.last_said, self._saving, self._confirm, self.check_note = None, False, None, ""
+        missing = self.missing_values(values)
+        if missing:
+            e = MissingValue("this order has no " + ", ".join(plain for _, plain in missing))
+            e.fields = [name for name, _ in missing]
+            raise e
         self._ensure_open()
         known = dict(known or {})
         ctx = dict(self._base())
@@ -986,14 +1705,16 @@ class PlaywrightAdapter(Adapter):
             shot = self._shot(tag, "error")
             self._abandon() if not st["committed"] else None
             if isinstance(e, OrderNotFound) and st["committed"]:
+                kept = e.__dict__
                 e = StructuralError(str(e))                  # "nothing was saved" would be untrue: part of the order is already in the ERP
+                e.__dict__.update(kept)
             e.screenshot = shot
             e.committed = st["committed"]
             raise e
         ref = st["vars"].get("order_ref") or st["vars"].get("erp_ref") or ctx.get("order_ref") or ctx.get("erp_ref")
         ctx["order_ref"] = ref or ctx.get("order_ref", "")
         try:
-            readback = self._readback(ctx)
+            readback = self._readback(ctx, final=True)
         except ERPError as e:
             shot = self._shot(tag, "readback-error")
             e.screenshot, e.committed = shot, True
@@ -1007,7 +1728,7 @@ class PlaywrightAdapter(Adapter):
         if not mism and unchecked:
             msg += " (not read back, so not checked: " + ", ".join(unchecked[:12]) + ")"
         return EntryResult(ok=not mism, rehearsal=False, committed=True, erp_ref=ref, readback=readback, mismatches=mism,
-                           screenshot=shot, message=msg)
+                           screenshot=shot, message=msg, check=self.check_note)
 
     def _abandon(self):
         """Leave a half-filled form without saving it."""

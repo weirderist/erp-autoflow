@@ -1,5 +1,5 @@
 {
- "_note": "Draft adapter for the browser ERP surveyed read-only. Copy to site/erp_adapter.json. Untested against the real ERP: run PRACTICE mode first and check every screenshot. Login is done by hand once (the browser profile keeps it); after the ERP's 15-minute idle logout the entry pauses.",
+ "_note": "The browser ERP as surveyed read-only and compared with a screen recording. Order, Style, then Shipment (sizes and rates, one SAVE). A site/ copy of the first survey keeps its Order and Style steps and gets the rest from this file. Login is done by the program or by hand.",
  "base_url": "{env.ERP_URL}",
  "login": {
   "url": "{base_url}/Login/LoginIndex",
@@ -29,7 +29,7 @@
   {
    "do": "capture",
    "as": "order_ref",
-   "selector": "#tMbody tbody tr:has(td:nth-child(5):text-is(\"{po_number}\")) td:nth-child(3)",
+   "selector": "#tMbody tbody tr:has(td:nth-child(5):text-is(\"{po_number}\")) td:nth-child(3), #tMbody tbody tr:has(td:nth-child(4):has-text(\"{po_number}\")) td:nth-child(3)",
    "optional": true,
    "unique": true,
    "timeout_ms": 2000
@@ -58,7 +58,8 @@
    "steps": [
     {
      "do": "click",
-     "selector": "#AddnewOrd-"
+     "selector": "#AddnewOrd-",
+     "label": "the Add order button"
     },
     {
      "do": "wait",
@@ -92,57 +93,62 @@
     {
      "do": "fill",
      "selector": "#dtOrderDate",
-     "value": "{po_date|%d/%m/%Y}",
-     "if": "{po_date}"
+     "value": "{po_date|%d/%m/%Y}"
     },
     {
      "do": "press",
-     "key": "Escape",
-     "if": "{po_date}"
+     "key": "Escape"
     },
     {
      "do": "fill",
      "selector": "#dtRefDate",
-     "value": "{po_date|%d/%m/%Y}",
-     "if": "{po_date}"
+     "value": "{po_date|%d/%m/%Y}"
     },
     {
      "do": "press",
-     "key": "Escape",
-     "if": "{po_date}"
+     "key": "Escape"
     },
     {
      "do": "expect_not_text",
      "selector": "#select2-ddlShipMode-container",
-     "contains": "--Select"
+     "contains": "--Select",
+     "message": "Ship Mode is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
     },
     {
      "do": "expect_not_text",
      "selector": "#select2-ddlPayment-container",
-     "contains": "--Select"
+     "contains": "--Select",
+     "message": "Payment is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
     },
     {
      "do": "expect_not_text",
      "selector": "#select2-ddlManager-container",
-     "contains": "--Select"
+     "contains": "--Select",
+     "message": "Manager is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
     },
     {
      "do": "expect_not_text",
      "selector": "#select2-ddlMerch-container",
-     "contains": "--Select"
+     "contains": "--Select",
+     "message": "Merchandiser is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
     },
     {
      "do": "click",
      "selector": "#btnAdd",
-     "commit": true
+     "commit": true,
+     "label": "SAVE"
     },
     {
      "do": "popup",
      "allow": [
       "saved",
       "success"
-     ]
-    },
+     ],
+     "optional": true,
+     "timeout_ms": 4000
+    }
+   ],
+   "verify": [
     {
      "do": "goto",
      "url": "{base_url}/BulkOrder/BulkOrderIndex"
@@ -166,7 +172,8 @@
      "selector": "#tMbody tbody tr:has(td:nth-child(5):text-is(\"{po_number}\")) td:nth-child(3)",
      "unique": true
     }
-   ]
+   ],
+   "missing": "The order was not found in the ERP list after pressing Add"
   },
   {
    "do": "for_each",
@@ -199,7 +206,8 @@
       },
       {
        "do": "click",
-       "selector": "input.btn_bom_act"
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
       },
       {
        "do": "sleep",
@@ -217,7 +225,8 @@
         "Planning has been made",
         "Shipment has been made"
        ],
-       "optional": true
+       "optional": true,
+       "timeout_ms": 3000
       },
       {
        "do": "select2",
@@ -235,7 +244,8 @@
       {
        "do": "expect_colours",
        "table": "#tblcolordetails",
-       "column": "Color"
+       "column": "Color",
+       "remove": "td:last-child :is(button, a, input, i, span, img)"
       },
       {
        "do": "select2",
@@ -252,12 +262,14 @@
       {
        "do": "expect_not_text",
        "selector": "#select2-ddlCurrencyload-container",
-       "contains": "--Select"
+       "contains": "--Select",
+       "message": "Currency is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
       },
       {
        "do": "expect_not_text",
        "selector": "#select2-ddlseason-container",
-       "contains": "--Select"
+       "contains": "--Select",
+       "message": "Season is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
       },
       {
        "do": "fill",
@@ -280,16 +292,89 @@
       {
        "do": "click",
        "selector": "#btnAdd",
-       "commit": true
+       "commit": true,
+       "label": "SAVE"
       },
       {
        "do": "popup",
        "allow": [
         "saved",
         "success"
-       ]
+       ],
+       "optional": true,
+       "timeout_ms": 4000
       }
-     ]
+     ],
+     "verify": [
+      {
+       "do": "wait",
+       "selector": "#select2-ddlstyle-container",
+       "state": "hidden",
+       "label": "the style window to close"
+      },
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button",
+       "optional": true,
+       "timeout_ms": 1500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "sleep",
+       "ms": 500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "click",
+       "selector": "button[title=StyleAdd]",
+       "try": [
+        "button[title=StyleAdd]:visible",
+        "td:last-child :is(button, a, input, i, span, img):visible"
+       ],
+       "in_row": "{order_ref}",
+       "label": "the + button on the order's row",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "popup",
+       "optional": true,
+       "timeout_ms": 3000,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "wait",
+       "selector": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")",
+       "label": "the style of this order"
+      }
+     ],
+     "missing": "The style was not found on the order in the ERP after pressing SAVE"
     },
     {
      "do": "stage",
@@ -297,249 +382,381 @@
      "steps": [
       {
        "do": "goto",
-       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+       "url": "{base_url}/BulkOrder/BulkOrderIndex",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "wait",
-       "selector": "#tMbody tbody tr"
+       "selector": "#tMbody tbody tr",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "fill",
        "selector": "input[type=search][aria-controls=tMbody]",
-       "value": "{order_ref}"
+       "value": "{order_ref}",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "sleep",
-       "ms": 1500
+       "ms": 1500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "expect_row",
-       "text": "{order_ref}"
+       "text": "{order_ref}",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "click",
-       "selector": "input.btn_bom_act"
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button",
+       "optional": true,
+       "timeout_ms": 1500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "sleep",
-       "ms": 500
+       "ms": 500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "click",
-       "selector": "button[title=Edit]",
-       "in_row": "{order_ref}"
+       "selector": "button[title=StyleAdd]",
+       "try": [
+        "button[title=StyleAdd]:visible",
+        "td:last-child :is(button, a, input, i, span, img):visible"
+       ],
+       "in_row": "{order_ref}",
+       "label": "the + button on the order's row",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "popup",
-       "allow": [
-        "Data Loaded SuccessFully",
-        "Planning has been made",
-        "Shipment has been made"
-       ],
-       "optional": true
-      },
-      {
-       "do": "popup",
-       "allow": [
-        "Shipment has been made",
-        "Planning has been made"
-       ],
-       "optional": true
+       "optional": true,
+       "timeout_ms": 3000,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
       },
       {
        "do": "click",
        "selector": "#myModal button.btn-danger:visible",
-       "optional": true
+       "try": [
+        ":is(button, a):text-matches('^\\\\s*close\\\\s*$', 'i'):visible",
+        "input[value='close' i]:visible"
+       ],
+       "optional": true,
+       "timeout_ms": 6000,
+       "label": "the Close button of a window in the way"
       },
       {
        "do": "click",
-       "selector": "#addship"
+       "selector": "#addship",
+       "try": [
+        ":is(button, a):text-matches('shipment\\\\s*info', 'i'):visible",
+        "input[value='SHIPMENT INFO' i]:visible"
+       ],
+       "label": "the SHIPMENT INFO button"
+      },
+      {
+       "do": "sleep",
+       "ms": 700
       },
       {
        "do": "click",
        "selector": "button[title=ShipAdd]",
-       "optional": true
+       "try": [
+        "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\") [title=ShipAdd]:visible",
+        "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\") td:last-child :is(button, a, input, i, span, img):visible"
+       ],
+       "label": "the + button on the style's row"
+      },
+      {
+       "do": "popup",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "wait",
+       "selector": "#txtShipDate",
+       "try": [
+        "input[placeholder='ShipDate' i]:visible"
+       ],
+       "label": "the shipment screen"
+      },
+      {
+       "do": "expect_shown",
+       "value": "{order_ref}",
+       "in": "boxes",
+       "timeout_ms": 10000,
+       "label": "this order's number on the shipment screen"
       },
       {
        "do": "fill",
        "selector": "#txtAssort",
-       "value": "{assort_no}"
+       "try": [
+        "input[placeholder^='Ass' i]:visible"
+       ],
+       "value": "{assort_no}",
+       "label": "Ass.No"
       },
       {
        "do": "fill",
        "selector": "#txtShipDate",
-       "value": "{ship_date|%d/%m/%Y}"
-      },
-      {
-       "do": "press",
-       "key": "Escape"
+       "try": [
+        "input[placeholder='ShipDate' i]:visible"
+       ],
+       "value": "{ship_date|%d/%m/%Y}",
+       "then_press": "Tab",
+       "label": "Ship Date"
       },
       {
        "do": "select2",
        "selector": "#ddlDest",
-       "value": "{destination}"
+       "value": "{destination}",
+       "shown_ok": true
       },
       {
        "do": "select2",
        "selector": "#ddlPort",
-       "value": "{load_port}"
+       "value": "{load_port}",
+       "shown_ok": true
       },
       {
        "do": "fill",
        "selector": "#txtShipQuantity",
-       "value": "{qty}"
+       "try": [
+        "input[placeholder='Quantity' i]:visible"
+       ],
+       "value": "{qty}",
+       "label": "Quantity"
       },
       {
        "do": "fill",
        "selector": "#txtallowance",
-       "value": "{allowance}"
+       "try": [
+        "input[placeholder='Allowance' i]:visible"
+       ],
+       "value": "{allowance}",
+       "label": "Allowance",
+       "if_empty": "input[placeholder='Allowance' i]:visible, #txtallowance"
       },
       {
        "do": "fill",
        "selector": "#txtdeldate",
-       "value": "{del_date|%d/%m/%Y}",
-       "if": "{del_date}"
-      },
-      {
-       "do": "press",
-       "key": "Escape",
-       "if": "{del_date}"
-      },
-      {
-       "do": "click",
-       "selector": "button.btn-success:has-text('FILL')"
-      },
-      {
-       "do": "popup",
-       "allow": [
-        "Data Loaded SuccessFully",
-        "Planning has been made",
-        "Shipment has been made"
+       "try": [
+        "input[placeholder='Dely Date' i]:visible"
        ],
-       "optional": true
+       "value": "{del_date|%d/%m/%Y}",
+       "then_press": "Tab",
+       "label": "Delivery Date"
       },
       {
        "do": "click",
-       "selector": "#btnShipAdd"
+       "selector": "#btnShipAdd",
+       "label": "the + (Add) button of the shipment line",
+       "try": [
+        "#btnShipAdd:visible",
+        "xpath=//input[@placeholder='Prod Qty']/following::*[self::button or self::a or self::i][1]",
+        "[title='Add' i]:visible"
+       ]
       },
       {
        "do": "fill_grid",
        "table": "#tPKcsbody",
+       "try": [
+        "#tPKcsbody",
+        "table:visible:has(th:text-is('Color')):has(input)"
+       ],
        "header_row": 0,
        "by": "colours",
-       "values": "sizes",
        "first_row": 1,
        "row": 1,
-       "input": "input.calcqty"
+       "input": "input",
+       "values": "sizes"
       },
       {
        "do": "expect_value",
        "selector": "#txttot",
        "equals": "{qty}",
-       "numeric": true
+       "numeric": true,
+       "if_visible": "#txttot"
       },
       {
        "do": "click",
-       "selector": "#Add",
-       "commit": true
-      },
-      {
-       "do": "popup",
-       "allow": [
-        "saved",
-        "success"
-       ]
-      }
-     ]
-    },
-    {
-     "do": "stage",
-     "name": "rate",
-     "steps": [
-      {
-       "do": "goto",
-       "url": "{base_url}/BulkOrder/BulkOrderIndex"
-      },
-      {
-       "do": "wait",
-       "selector": "#tMbody tbody tr"
-      },
-      {
-       "do": "fill",
-       "selector": "input[type=search][aria-controls=tMbody]",
-       "value": "{order_ref}"
-      },
-      {
-       "do": "sleep",
-       "ms": 1500
-      },
-      {
-       "do": "expect_row",
-       "text": "{order_ref}"
-      },
-      {
-       "do": "click",
-       "selector": "input.btn_bom_act"
-      },
-      {
-       "do": "sleep",
-       "ms": 500
-      },
-      {
-       "do": "click",
-       "selector": "button[title=Edit]",
-       "in_row": "{order_ref}"
-      },
-      {
-       "do": "popup",
-       "allow": [
-        "Data Loaded SuccessFully",
-        "Planning has been made",
-        "Shipment has been made"
+       "selector": "#btnPivotRate",
+       "try": [
+        "#btnPivotRate:visible",
+        ":is(button, a):text-matches('^\\\\s*rate\\\\s*$', 'i'):visible",
+        "input[value='rate' i]:visible"
        ],
-       "optional": true
-      },
-      {
-       "do": "click",
-       "selector": "#myModal button.btn-danger:visible",
-       "optional": true
-      },
-      {
-       "do": "click",
-       "selector": "#addship"
-      },
-      {
-       "do": "click",
-       "selector": "button#Editbtnship"
-      },
-      {
-       "do": "click",
-       "selector": "#btnPivotRate"
+       "label": "the RATE button",
+       "rates_part": true
       },
       {
        "do": "fill_grid",
        "table": "#tPKcsbody",
+       "try": [
+        "#tPKcsbody",
+        "table:visible:has(th:text-is('Color')):has(input)"
+       ],
        "header_row": 0,
        "by": "colours",
+       "first_row": 1,
+       "row": 1,
+       "input": "input",
        "values": "rates",
-       "first_row": 2,
-       "row": 2,
-       "input": "input.txtshiprate"
+       "rates_part": true
       },
       {
        "do": "click",
-       "selector": "#Update",
-       "commit": true
+       "selector": "#Add",
+       "try": [
+        ":is(button, a):text-matches('^\\\\s*save\\\\s*$', 'i'):visible",
+        "input[value='save' i]:visible"
+       ],
+       "commit": true,
+       "label": "SAVE"
       },
       {
        "do": "popup",
+       "optional": true,
+       "timeout_ms": 4000,
        "allow": [
-        "updated",
         "saved",
         "success"
        ]
       }
-     ]
+     ],
+     "verify": [
+      {
+       "do": "wait",
+       "selector": "input[placeholder='ShipDate' i], #txtShipDate",
+       "state": "hidden",
+       "label": "the shipment screen to close"
+      },
+      {
+       "do": "wait",
+       "selector": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")",
+       "label": "the style page after saving"
+      }
+     ],
+     "recheck": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button",
+       "optional": true,
+       "timeout_ms": 1500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "sleep",
+       "ms": 500,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "click",
+       "selector": "button[title=StyleAdd]",
+       "try": [
+        "button[title=StyleAdd]:visible",
+        "td:last-child :is(button, a, input, i, span, img):visible"
+       ],
+       "in_row": "{order_ref}",
+       "label": "the + button on the order's row",
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "popup",
+       "optional": true,
+       "timeout_ms": 3000,
+       "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+      },
+      {
+       "do": "click",
+       "selector": "#myModal button.btn-danger:visible",
+       "try": [
+        ":is(button, a):text-matches('^\\\\s*close\\\\s*$', 'i'):visible",
+        "input[value='close' i]:visible"
+       ],
+       "optional": true,
+       "timeout_ms": 6000,
+       "label": "the Close button of a window in the way"
+      },
+      {
+       "do": "click",
+       "selector": "#addship",
+       "try": [
+        ":is(button, a):text-matches('shipment\\\\s*info', 'i'):visible",
+        "input[value='SHIPMENT INFO' i]:visible"
+       ],
+       "label": "the SHIPMENT INFO button"
+      },
+      {
+       "do": "sleep",
+       "ms": 700
+      },
+      {
+       "do": "click",
+       "selector": "button[title=ShipAdd]",
+       "try": [
+        "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\") [title=ShipAdd]:visible",
+        "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\") td:last-child :is(button, a, input, i, span, img):visible"
+       ],
+       "label": "the + button on the style's row"
+      },
+      {
+       "do": "popup",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "wait",
+       "selector": "#txtShipDate",
+       "try": [
+        "input[placeholder='ShipDate' i]:visible"
+       ],
+       "label": "the shipment screen"
+      },
+      {
+       "do": "expect_shown",
+       "value": "{order_ref}",
+       "in": "boxes",
+       "timeout_ms": 10000,
+       "label": "this order's number on the shipment screen"
+      },
+      {
+       "do": "expect_shown",
+       "value": "{ship_date|%d/%m/%Y}",
+       "timeout_ms": 8000,
+       "label": "the saved shipment line"
+      }
+     ],
+     "missing": "The shipment was not saved as far as the screen shows: its window did not close after SAVE"
     }
    ]
   }
@@ -548,85 +765,150 @@
   "steps": [
    {
     "do": "goto",
-    "url": "{base_url}/BulkOrder/BulkOrderIndex"
+    "url": "{base_url}/BulkOrder/BulkOrderIndex",
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "wait",
-    "selector": "#tMbody tbody tr"
+    "selector": "#tMbody tbody tr",
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "fill",
     "selector": "input[type=search][aria-controls=tMbody]",
-    "value": "{order_ref}"
+    "value": "{order_ref}",
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "sleep",
-    "ms": 1500
+    "ms": 1500,
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
+   },
+   {
+    "do": "expect_row",
+    "text": "{order_ref}",
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "click",
-    "selector": "input.btn_bom_act"
+    "selector": "input.btn_bom_act",
+    "label": "the row's action button",
+    "optional": true,
+    "timeout_ms": 1500,
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "sleep",
-    "ms": 500
+    "ms": 500,
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "click",
-    "selector": "button[title=Edit]",
-    "in_row": "{order_ref}"
+    "selector": "button[title=StyleAdd]",
+    "try": [
+     "button[title=StyleAdd]:visible",
+     "td:last-child :is(button, a, input, i, span, img):visible"
+    ],
+    "in_row": "{order_ref}",
+    "label": "the + button on the order's row",
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "popup",
-    "allow": [
-     "Data Loaded SuccessFully",
-     "Planning has been made",
-     "Shipment has been made"
-    ],
-    "optional": true
-   },
-   {
-    "do": "popup",
-    "allow": [
-     "Data Loaded SuccessFully",
-     "Planning has been made",
-     "Shipment has been made"
-    ],
-    "optional": true
+    "optional": true,
+    "timeout_ms": 3000,
+    "if_hidden": "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\")"
    },
    {
     "do": "click",
     "selector": "#myModal button.btn-danger:visible",
-    "optional": true
+    "try": [
+     ":is(button, a):text-matches('^\\\\s*close\\\\s*$', 'i'):visible",
+     "input[value='close' i]:visible"
+    ],
+    "optional": true,
+    "timeout_ms": 6000,
+    "label": "the Close button of a window in the way"
    },
    {
     "do": "click",
-    "selector": "#addship"
+    "selector": "#addship",
+    "try": [
+     ":is(button, a):text-matches('shipment\\\\s*info', 'i'):visible",
+     "input[value='SHIPMENT INFO' i]:visible"
+    ],
+    "label": "the SHIPMENT INFO button"
+   },
+   {
+    "do": "sleep",
+    "ms": 700
    },
    {
     "do": "click",
-    "selector": "button#Editbtnship"
+    "selector": "button[title=ShipAdd]",
+    "try": [
+     "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\") [title=ShipAdd]:visible",
+     "tr:has(td:text-is(\"{order_ref}\")):has-text(\"{style_code}\") td:last-child :is(button, a, input, i, span, img):visible"
+    ],
+    "label": "the + button on the style's row"
+   },
+   {
+    "do": "popup",
+    "optional": true,
+    "timeout_ms": 3000
    },
    {
     "do": "wait",
-    "selector": "#tPKbody tr"
+    "selector": "#txtShipDate",
+    "try": [
+     "input[placeholder='ShipDate' i]:visible"
+    ],
+    "label": "the shipment screen"
+   },
+   {
+    "do": "expect_shown",
+    "value": "{order_ref}",
+    "in": "boxes",
+    "timeout_ms": 10000,
+    "label": "this order's number on the shipment screen"
+   },
+   {
+    "do": "click",
+    "selector": "#Editbtnship",
+    "try": [
+     "tr:has-text('{ship_date|%d/%m/%Y}') td:last-child :is(button, a, input, i, span, img):visible"
+    ],
+    "optional": true,
+    "timeout_ms": 4000,
+    "label": "the edit button of the saved shipment line"
+   },
+   {
+    "do": "popup",
+    "optional": true,
+    "timeout_ms": 2000
+   },
+   {
+    "do": "wait",
+    "selector": "#tPKbody tr",
+    "try": [
+     "table:visible:has(th:text-is('Size')):has(th:text-is('Quantity')) tbody tr"
+    ],
+    "label": "the saved size list"
    }
   ],
-  "header": {
-   "ref_no": {
-    "selector": "#txtRefNo",
-    "attr": "value"
-   }
-  },
   "lines": {
-   "row_selector": "#tPKbody",
+   "row_selector": [
+    "#tPKbody",
+    "table:visible:has(th:text-is('Size')):has(th:text-is('Quantity')) tbody"
+   ],
    "cells": {},
    "sizes": {
     "selector": "tr",
     "name": "td:nth-child(3)",
-    "qty": "#txtshipQty",
+    "qty": "#txtshipQty, td:nth-child(4) input",
     "qty_attr": "value"
    }
   }
- }
+ },
+ "flow": 2
 }

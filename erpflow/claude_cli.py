@@ -1,4 +1,5 @@
-"""Claude: used ONLY to learn a new buyer format (write a recipe). Never to read a file's values.
+"""Claude calls. Formats, doubtful values and learned rules get MASKED text; the first-order check (firstcheck.py) and the stuck handler
+(stuck.py, with a screenshot) see real data. Claude only ever answers JSON: it never acts.
 
 Asked with `claude -p` on this PC's Claude login (Pro/Max subscription, no API key, no per-token bill).
 
@@ -8,6 +9,7 @@ recipe schema. A reply that is not valid JSON in that shape is rejected, so pros
 ANTHROPIC_API_KEY is removed from the child's environment: in -p mode a present key ALWAYS wins over the subscription login.
 Calls are counted per hour (max_calls_per_hour) and every call's token usage is logged.
 """
+import base64
 import json
 import os
 import re
@@ -187,9 +189,9 @@ def run_claude(db, system, prompt, kind="new", proposal_id=None):
                  else parse_reply(str(obj.get("result") or "")))
 
 
-def ask_json(db, system, prompt, schema, kind="learn", fast=False):
+def ask_json(db, system, prompt, schema, kind="learn", fast=False, images=()):
     """One `claude -p` call that must answer with a JSON object of `schema` -> dict. Same limits, logging and safety flags as above;
-    uses the stronger model / effort of the settings (claude.learn_model, claude.learn_effort)."""
+    uses the stronger model / effort of the settings (claude.learn_model, claude.learn_effort). images = [(media type, bytes)]."""
     cfg = settings.load()["claude"]
 
     def parse(obj):
@@ -203,10 +205,32 @@ def ask_json(db, system, prompt, schema, kind="learn", fast=False):
             raise BadReply("the reply was not a JSON object")
         return data
     model, effort = (cfg["model"], cfg["effort"]) if fast else (cfg.get("learn_model"), cfg.get("learn_effort"))      # fast = the everyday Sonnet of the formats
-    return _call(db, system, prompt, kind, None, parse, schema=schema, model=model, effort=effort)
+    return _call(db, system, prompt, kind, None, parse, schema=schema, model=model, effort=effort, images=images)
 
 
-def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None, effort=None):
+def _with_images(cmd, prompt, images):
+    """Pictures go in as one stream-json user message on stdin (tools stay off, nothing is written to disk)."""
+    cmd[cmd.index("--output-format") + 1] = "stream-json"
+    cmd += ["--input-format", "stream-json", "--verbose"]
+    content = [{"type": "text", "text": prompt}]
+    content += [{"type": "image", "source": {"type": "base64", "media_type": kind, "data": base64.b64encode(data).decode()}}
+                for kind, data in images]
+    return cmd, json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+
+def _result_line(out):
+    """The "result" message of a stream-json reply (one JSON object per line)."""
+    for line in reversed(out.splitlines()):
+        try:
+            o = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(o, dict) and o.get("type") == "result":
+            return o
+    return None
+
+
+def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None, effort=None, images=()):
     cfg = settings.load()["claude"]
     if not find_binary():
         raise ClaudeUnavailable("Claude Code is not installed on this PC (command 'claude' not found)")
@@ -220,6 +244,8 @@ def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None,
 
     paths.CLAUDE_CWD.mkdir(parents=True, exist_ok=True)
     cmd = command(cfg, schema, system, model, effort)
+    if images:
+        cmd, prompt = _with_images(cmd, prompt, images)
     t0 = time.time()
     rec = dict(ts=t0, proposal_id=proposal_id, kind=kind, ok=0, input_tokens=0, output_tokens=0, cache_read=0,
                cache_write=0, cost_usd=0.0, seconds=0.0, error=None)
@@ -233,7 +259,7 @@ def _call(db, system, prompt, kind, proposal_id, parse, schema=None, model=None,
     rec["seconds"] = time.time() - t0
     out, err = (cp.stdout or "").strip(), (cp.stderr or "").strip()
     try:
-        obj = json.loads(out) if out else None
+        obj = _result_line(out) if images else json.loads(out) if out else None
     except json.JSONDecodeError:
         obj = None
     if isinstance(obj, list):                      # some versions emit the whole message list

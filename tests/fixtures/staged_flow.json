@@ -1,0 +1,910 @@
+{
+ "_note": "TEST FIXTURE: an ERP that saves in four steps (order, style, shipment, rate). Used to test the stage bookkeeping and the stuck handler.",
+ "base_url": "{env.ERP_URL}",
+ "login": {
+  "url": "{base_url}/Login/LoginIndex",
+  "logged_in": "text=Sales Management",
+  "manual": true,
+  "wait_s": 300,
+  "steps": []
+ },
+ "find_order": [
+  {
+   "do": "goto",
+   "url": "{base_url}/BulkOrder/BulkOrderIndex"
+  },
+  {
+   "do": "wait",
+   "selector": "#tMbody tbody tr"
+  },
+  {
+   "do": "fill",
+   "selector": "input[type=search][aria-controls=tMbody]",
+   "value": "{po_number}"
+  },
+  {
+   "do": "sleep",
+   "ms": 1800
+  },
+  {
+   "do": "capture",
+   "as": "order_ref",
+   "selector": "#tMbody tbody tr:has(td:nth-child(5):text-is(\"{po_number}\")) td:nth-child(3), #tMbody tbody tr:has(td:nth-child(4):has-text(\"{po_number}\")) td:nth-child(3)",
+   "optional": true,
+   "unique": true,
+   "timeout_ms": 2000
+  }
+ ],
+ "open_new": [
+  {
+   "do": "goto",
+   "url": "{base_url}/BulkOrder/BulkOrderIndex"
+  },
+  {
+   "do": "wait",
+   "selector": "#tMbody tbody tr"
+  }
+ ],
+ "open_existing": [
+  {
+   "do": "goto",
+   "url": "{base_url}/BulkOrder/BulkOrderIndex"
+  }
+ ],
+ "entry": [
+  {
+   "do": "stage",
+   "name": "post",
+   "steps": [
+    {
+     "do": "click",
+     "selector": "#AddnewOrd-",
+     "label": "the Add order button"
+    },
+    {
+     "do": "wait",
+     "selector": "#myModal1 #txtRefNo"
+    },
+    {
+     "do": "select2",
+     "selector": "#ddlBuyer",
+     "value": "{buyer_label}"
+    },
+    {
+     "do": "fill",
+     "selector": "#txtRefNo",
+     "value": "{ref_no}"
+    },
+    {
+     "do": "fill",
+     "selector": "#txtBuyRefNo",
+     "value": "{po_number}"
+    },
+    {
+     "do": "fill",
+     "selector": "#txtQty",
+     "value": "{order_qty}"
+    },
+    {
+     "do": "select2",
+     "selector": "#ddlUom",
+     "value": "{unit_label}"
+    },
+    {
+     "do": "fill",
+     "selector": "#dtOrderDate",
+     "value": "{po_date|%d/%m/%Y}"
+    },
+    {
+     "do": "press",
+     "key": "Escape"
+    },
+    {
+     "do": "fill",
+     "selector": "#dtRefDate",
+     "value": "{po_date|%d/%m/%Y}"
+    },
+    {
+     "do": "press",
+     "key": "Escape"
+    },
+    {
+     "do": "expect_not_text",
+     "selector": "#select2-ddlShipMode-container",
+     "contains": "--Select",
+     "message": "Ship Mode is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
+    },
+    {
+     "do": "expect_not_text",
+     "selector": "#select2-ddlPayment-container",
+     "contains": "--Select",
+     "message": "Payment is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
+    },
+    {
+     "do": "expect_not_text",
+     "selector": "#select2-ddlManager-container",
+     "contains": "--Select",
+     "message": "Manager is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
+    },
+    {
+     "do": "expect_not_text",
+     "selector": "#select2-ddlMerch-container",
+     "contains": "--Select",
+     "message": "Merchandiser is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
+    },
+    {
+     "do": "click",
+     "selector": "#btnAdd",
+     "commit": true,
+     "label": "SAVE"
+    },
+    {
+     "do": "popup",
+     "allow": [
+      "saved",
+      "success"
+     ],
+     "optional": true,
+     "timeout_ms": 4000
+    }
+   ],
+   "verify": [
+    {
+     "do": "goto",
+     "url": "{base_url}/BulkOrder/BulkOrderIndex"
+    },
+    {
+     "do": "wait",
+     "selector": "#tMbody tbody tr"
+    },
+    {
+     "do": "fill",
+     "selector": "input[type=search][aria-controls=tMbody]",
+     "value": "{po_number}"
+    },
+    {
+     "do": "sleep",
+     "ms": 1800
+    },
+    {
+     "do": "capture",
+     "as": "order_ref",
+     "selector": "#tMbody tbody tr:has(td:nth-child(5):text-is(\"{po_number}\")) td:nth-child(3)",
+     "unique": true
+    }
+   ],
+   "missing": "The order was not found in the ERP list after pressing Add"
+  },
+  {
+   "do": "for_each",
+   "over": "lines",
+   "steps": [
+    {
+     "do": "stage",
+     "name": "style",
+     "steps": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
+      },
+      {
+       "do": "sleep",
+       "ms": 500
+      },
+      {
+       "do": "click",
+       "selector": "button[title=StyleAdd]",
+       "in_row": "{order_ref}"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "select2",
+       "selector": "#ddlstyle",
+       "value": "{style_option}",
+       "alt": [
+        "{style_code}",
+        "{style_code}({season_no})"
+       ]
+      },
+      {
+       "do": "sleep",
+       "ms": 900
+      },
+      {
+       "do": "expect_colours",
+       "table": "#tblcolordetails",
+       "column": "Color",
+       "remove": "td:last-child :is(button, a, input, i, span, img)"
+      },
+      {
+       "do": "select2",
+       "selector": "#ddlseason",
+       "value": "{season_no}",
+       "if": "{season_no}"
+      },
+      {
+       "do": "select2",
+       "selector": "#ddlCurrencyload",
+       "value": "{currency_label}",
+       "if": "{currency_label}"
+      },
+      {
+       "do": "expect_not_text",
+       "selector": "#select2-ddlCurrencyload-container",
+       "contains": "--Select",
+       "message": "Currency is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
+      },
+      {
+       "do": "expect_not_text",
+       "selector": "#select2-ddlseason-container",
+       "contains": "--Select",
+       "message": "Season is empty in the ERP form: the ERP did not fill it in. Set it in the ERP (buyer or style master)"
+      },
+      {
+       "do": "fill",
+       "selector": "#txtdesc",
+       "value": "{description}",
+       "if": "{description}"
+      },
+      {
+       "do": "fill",
+       "selector": "#txtcertificate",
+       "value": "{certification}",
+       "if": "{certification}"
+      },
+      {
+       "do": "expect_value",
+       "selector": "#txtquantity",
+       "equals": "{total_qty}",
+       "numeric": true
+      },
+      {
+       "do": "click",
+       "selector": "#btnAdd",
+       "commit": true,
+       "label": "SAVE"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "saved",
+        "success"
+       ],
+       "optional": true,
+       "timeout_ms": 4000
+      }
+     ],
+     "verify": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
+      },
+      {
+       "do": "sleep",
+       "ms": 500
+      },
+      {
+       "do": "click",
+       "selector": "button[title=Edit]",
+       "in_row": "{order_ref}"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Shipment has been made",
+        "Planning has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#myModal button.btn-danger:visible",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "expect_shown",
+       "label": "the style of this order",
+       "value": "{style_code}",
+       "not_in": "#tMbody",
+       "timeout_ms": 8000
+      }
+     ],
+     "missing": "The style was not found on the order in the ERP after pressing Add"
+    },
+    {
+     "do": "stage",
+     "name": "shipment",
+     "steps": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
+      },
+      {
+       "do": "sleep",
+       "ms": 500
+      },
+      {
+       "do": "click",
+       "selector": "button[title=Edit]",
+       "in_row": "{order_ref}"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Shipment has been made",
+        "Planning has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#myModal button.btn-danger:visible",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#addship",
+       "label": "the Shipment tab (#addship)"
+      },
+      {
+       "do": "click",
+       "selector": "button[title=ShipAdd]:visible, tr:has-text(\"{style_code}\") td:last-child :is(button, a):visible",
+       "optional": true,
+       "if_hidden": "#txtAssort, input[placeholder^='Ass' i]",
+       "label": "the + button on the style row (ShipAdd)",
+       "timeout_ms": 3000
+      },
+      {
+       "do": "fill",
+       "selector": "#txtAssort, input[placeholder^='Ass' i]:visible",
+       "value": "{assort_no}"
+      },
+      {
+       "do": "fill",
+       "selector": "#txtShipDate, input[placeholder='ShipDate' i]:visible",
+       "value": "{ship_date|%d/%m/%Y}",
+       "then_press": "Tab"
+      },
+      {
+       "do": "select2",
+       "selector": "#ddlDest",
+       "value": "{destination}"
+      },
+      {
+       "do": "select2",
+       "selector": "#ddlPort",
+       "value": "{load_port}"
+      },
+      {
+       "do": "fill",
+       "selector": "#txtShipQuantity, input[placeholder='Quantity' i]:visible",
+       "value": "{qty}"
+      },
+      {
+       "do": "fill",
+       "selector": "#txtallowance, input[placeholder='Allowance' i]:visible",
+       "value": "{allowance}"
+      },
+      {
+       "do": "fill",
+       "selector": "#txtdeldate, input[placeholder='Dely Date' i]:visible",
+       "value": "{del_date|%d/%m/%Y}",
+       "then_press": "Tab"
+      },
+      {
+       "do": "click",
+       "selector": "#btnShipAdd, [title='Add' i]:visible",
+       "label": "the Add shipment line button"
+      },
+      {
+       "do": "fill_grid",
+       "table": "#tPKcsbody",
+       "header_row": 0,
+       "by": "colours",
+       "values": "sizes",
+       "first_row": 1,
+       "row": 1,
+       "input": "input.calcqty"
+      },
+      {
+       "do": "expect_value",
+       "selector": "#txttot",
+       "equals": "{qty}",
+       "numeric": true,
+       "if_visible": "#txttot"
+      },
+      {
+       "do": "click",
+       "selector": "#btnPivotRate, button:text-is('RATE'):visible",
+       "label": "the Rate mode button"
+      },
+      {
+       "do": "fill_grid",
+       "table": "#tPKcsbody",
+       "header_row": 0,
+       "by": "colours",
+       "values": "rates",
+       "first_row": 1,
+       "row": 1,
+       "input": "input"
+      },
+      {
+       "do": "click",
+       "selector": "#Add",
+       "commit": true,
+       "label": "SAVE"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "saved",
+        "success"
+       ],
+       "optional": true,
+       "timeout_ms": 4000
+      }
+     ],
+     "verify": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
+      },
+      {
+       "do": "sleep",
+       "ms": 500
+      },
+      {
+       "do": "click",
+       "selector": "button[title=Edit]",
+       "in_row": "{order_ref}"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Shipment has been made",
+        "Planning has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#myModal button.btn-danger:visible",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#addship",
+       "label": "the Shipment tab (#addship)"
+      },
+      {
+       "do": "click",
+       "selector": "button#Editbtnship",
+       "label": "the Edit shipment button"
+      },
+      {
+       "do": "wait",
+       "selector": "#tPKbody tr"
+      }
+     ],
+     "missing": "The shipment was not found on the order in the ERP after pressing Add"
+    },
+    {
+     "do": "stage",
+     "name": "rate",
+     "steps": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
+      },
+      {
+       "do": "sleep",
+       "ms": 500
+      },
+      {
+       "do": "click",
+       "selector": "button[title=Edit]",
+       "in_row": "{order_ref}"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#myModal button.btn-danger:visible",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#addship",
+       "label": "the Shipment tab (#addship)"
+      },
+      {
+       "do": "click",
+       "selector": "button#Editbtnship",
+       "label": "the Edit shipment button"
+      },
+      {
+       "do": "click",
+       "selector": "#btnPivotRate",
+       "label": "the Rate mode button"
+      },
+      {
+       "do": "fill_grid",
+       "table": "#tPKcsbody",
+       "header_row": 0,
+       "by": "colours",
+       "values": "rates",
+       "first_row": 2,
+       "row": 2,
+       "input": "input.txtshiprate"
+      },
+      {
+       "do": "click",
+       "selector": "#Update",
+       "commit": true,
+       "label": "Update"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "updated",
+        "saved",
+        "success"
+       ],
+       "optional": true,
+       "timeout_ms": 4000
+      }
+     ],
+     "verify": [
+      {
+       "do": "goto",
+       "url": "{base_url}/BulkOrder/BulkOrderIndex"
+      },
+      {
+       "do": "wait",
+       "selector": "#tMbody tbody tr"
+      },
+      {
+       "do": "fill",
+       "selector": "input[type=search][aria-controls=tMbody]",
+       "value": "{order_ref}"
+      },
+      {
+       "do": "sleep",
+       "ms": 1500
+      },
+      {
+       "do": "expect_row",
+       "text": "{order_ref}"
+      },
+      {
+       "do": "click",
+       "selector": "input.btn_bom_act",
+       "label": "the row's action button"
+      },
+      {
+       "do": "sleep",
+       "ms": 500
+      },
+      {
+       "do": "click",
+       "selector": "button[title=Edit]",
+       "in_row": "{order_ref}"
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Data Loaded SuccessFully",
+        "Planning has been made",
+        "Shipment has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "popup",
+       "allow": [
+        "Shipment has been made",
+        "Planning has been made"
+       ],
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#myModal button.btn-danger:visible",
+       "optional": true,
+       "timeout_ms": 3000
+      },
+      {
+       "do": "click",
+       "selector": "#addship",
+       "label": "the Shipment tab (#addship)"
+      },
+      {
+       "do": "click",
+       "selector": "button#Editbtnship",
+       "label": "the Edit shipment button"
+      },
+      {
+       "do": "wait",
+       "selector": "#tPKbody tr"
+      },
+      {
+       "do": "click",
+       "selector": "#btnPivotRate",
+       "label": "the Rate mode button"
+      },
+      {
+       "do": "fill_grid",
+       "table": "#tPKcsbody",
+       "header_row": 0,
+       "by": "colours",
+       "values": "rates",
+       "first_row": 2,
+       "row": 2,
+       "input": "input.txtshiprate",
+       "check": true
+      }
+     ],
+     "missing": "The rates were not found on the shipment in the ERP after pressing Update"
+    }
+   ]
+  }
+ ],
+ "readback": {
+  "steps": [
+   {
+    "do": "goto",
+    "url": "{base_url}/BulkOrder/BulkOrderIndex"
+   },
+   {
+    "do": "wait",
+    "selector": "#tMbody tbody tr"
+   },
+   {
+    "do": "fill",
+    "selector": "input[type=search][aria-controls=tMbody]",
+    "value": "{order_ref}"
+   },
+   {
+    "do": "sleep",
+    "ms": 1500
+   },
+   {
+    "do": "click",
+    "selector": "input.btn_bom_act",
+    "label": "the row's action button"
+   },
+   {
+    "do": "sleep",
+    "ms": 500
+   },
+   {
+    "do": "click",
+    "selector": "button[title=Edit]",
+    "in_row": "{order_ref}"
+   },
+   {
+    "do": "popup",
+    "allow": [
+     "Data Loaded SuccessFully",
+     "Planning has been made",
+     "Shipment has been made"
+    ],
+    "optional": true,
+    "timeout_ms": 3000
+   },
+   {
+    "do": "popup",
+    "allow": [
+     "Data Loaded SuccessFully",
+     "Planning has been made",
+     "Shipment has been made"
+    ],
+    "optional": true,
+    "timeout_ms": 3000
+   },
+   {
+    "do": "click",
+    "selector": "#myModal button.btn-danger:visible",
+    "optional": true,
+    "timeout_ms": 3000
+   },
+   {
+    "do": "click",
+    "selector": "#addship",
+    "label": "the Shipment tab (#addship)"
+   },
+   {
+    "do": "click",
+    "selector": "button#Editbtnship",
+    "label": "the Edit shipment button"
+   },
+   {
+    "do": "wait",
+    "selector": "#tPKbody tr"
+   }
+  ],
+  "header": {
+   "ref_no": {
+    "selector": "#txtRefNo",
+    "attr": "value"
+   }
+  },
+  "lines": {
+   "row_selector": "#tPKbody",
+   "cells": {},
+   "sizes": {
+    "selector": "tr",
+    "name": "td:nth-child(3)",
+    "qty": "#txtshipQty",
+    "qty_attr": "value"
+   }
+  }
+ },
+ "flow": 2
+}

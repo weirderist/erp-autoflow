@@ -147,12 +147,18 @@ def test_an_error_box_after_save_stops_the_order_and_save_is_pressed_once(page_a
     assert st["committed"] is True and e.value.ask_person and saved(page) == 1
 
 
-def test_a_box_after_save_without_error_is_closed_and_the_order_goes_on(page_and_adapter):
+@pytest.mark.parametrize("text, goes_on", [("Order stored successfully", True), ("Order stored, answer unclear", False)])
+def test_after_save_a_done_message_goes_on_and_an_unknown_one_stops(page_and_adapter, text, goes_on):
     a, page = page_and_adapter
-    page.set_content(FORM + "<button id=save2 onclick=\"window.saved=(window.saved||0)+1; show('Order stored, answer unclear')\">Save</button>"
+    page.set_content(FORM + f"<button id=save2 onclick=\"window.saved=(window.saved||0)+1; show('{text}')\">Save</button>"
                      "<button id=nxt onclick=\"window.went=1\">Next</button>")
-    run(a, [{"do": "click", "selector": "#save2", "commit": True}, {"do": "click", "selector": "#nxt"}])
-    assert saved(page) == 1 and page.evaluate("window.went") == 1
+    steps = [{"do": "click", "selector": "#save2", "commit": True}, {"do": "click", "selector": "#nxt"}]
+    if goes_on:
+        run(a, steps)
+    else:
+        with pytest.raises(StructuralError, match=text):
+            run(a, steps)
+    assert saved(page) == 1 and bool(page.evaluate("window.went || 0")) is goes_on
 
 
 class AfterSave(Adapter):

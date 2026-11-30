@@ -22,7 +22,9 @@ def free_port():
 
 def test_gui_and_playwright_adapter(root):
     port = free_port()
-    (paths.CONFIG / "settings.json").write_text(json.dumps({"port": port, "review_first_n": 1, "local_draft": False, "entry": {
+    (paths.CONFIG / "settings.json").write_text(json.dumps({"port": port, "review_first_n": 1, "local_draft": False,
+        "auto_approve_formats": False, "claude_stuck_help": False,          # this test is about approving by hand, with no Claude
+        "entry": {
         "adapter": "playwright", "rehearsal": False, "delay_s": 0, "headless": True, "pause_after_first_live": False, "browser_channel": ""}}))
     settings._cache.update(mtime=None, value=None, root=None)
     ms.build(paths.INBOX, [("a1.pdf", "acme", 1, 12, False), ("a2.pdf", "acme", 2, 14, False), ("a3.pdf", "acme", 3, 13, False)])

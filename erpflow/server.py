@@ -392,7 +392,16 @@ def create_app(engine=None, start_threads=True):
         f["problems"] = js(f.pop("problems_json"), [])
         f["entries"] = db.all("SELECT id,mode,ok,erp_ref,message,screenshot,ts FROM entries WHERE file_id=? ORDER BY id DESC", (fid,))
         f["events"] = db.all("SELECT ts,level,msg FROM events WHERE file_id=? ORDER BY id DESC LIMIT 30", (fid,))
+        f["stages"] = eng.stage_state(fid)
         return f
+
+    @app.post("/api/files/{fid}/carry-on")
+    def carry_on(fid: int):
+        try:
+            eng.carry_on(fid)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        return {"ok": True}
 
     @app.get("/api/files/{fid}/pdf")
     def file_pdf(fid: int):
