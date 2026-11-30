@@ -13,6 +13,9 @@ from test_stages_and_hiccups import MAPPING, count, go, log, set_values
 
 pw = pytest.importorskip("playwright.sync_api")
 
+# as on the real order list, "Ref No" holds the style code: that row must never be taken for the style's own row
+REF = {**MAPPING, "derive": {"ref_no": "{po_number}-{brand_code}-{style_code}"}}
+
 PAGE = """<!doctype html><meta charset=utf-8><p>Sales Management</p><div id=app></div>
 <div id=ov style="display:none;position:fixed;inset:0;background:#fff;z-index:9"><span id=AlertlabelFL></span><button id=btnOkR>OK</button></div>
 <script>
@@ -166,7 +169,7 @@ def world(root, monkeypatch, request):
     steps = old_survey_copy() if getattr(request, "param", "") == "old copy" else shipped()
     (paths.CONFIG / "erp_adapter.json").write_text(json.dumps(steps))
     eng = one_ready(root)
-    (paths.CONFIG / "erp_mapping.json").write_text(json.dumps(MAPPING))
+    (paths.CONFIG / "erp_mapping.json").write_text(json.dumps(REF))
     erp = FakeErp()
 
     class Fake(PlaywrightAdapter):
@@ -194,7 +197,7 @@ def test_the_whole_process_of_the_recording_with_the_shipped_file_and_with_an_ol
     assert f["status"] == "entered", f["reason"]
     assert erp.state["saves"] == ["order", "style", "shipment"] and [m for m in log(eng) if m in WHOLE] == WHOLE
     (o,), (st,), (s,) = erp.state["orders"], erp.state["styles"], erp.state["ships"]
-    assert (o["po"], o["refNo"], o["qty"]) == ("PO7001", "PO7001-ACM", "40") and st["colours"] == ["Black", "Blue"]
+    assert (o["po"], o["refNo"], o["qty"]) == ("PO7001", "PO7001-ACM-ST100", "40") and st["colours"] == ["Black", "Blue"]
     assert (s["assort"], s["shipDate"], s["delDate"], s["qty"], s["allowance"]) == ("1", "20/02/2027", "05/02/2027", "40", "50")
     assert s["sizes"] == {"Black": {"S": "10", "M": "20"}, "Blue": {"S": "5", "M": "5"}}
     assert s["rates"] == {"Black": {"S": "4.5", "M": "4.5"}, "Blue": {"S": "4.5", "M": "4.5"}}
@@ -235,7 +238,7 @@ def test_a_rate_button_that_is_missing_never_stops_the_order_and_quantities_stay
 
 def test_a_half_entered_order_continues_from_the_shipment(world):
     eng, erp = world
-    erp.state["orders"] = [{"ref": "ERP-1", "po": "PO7001", "refNo": "PO7001-ACM", "qty": "40", "buyer": "ACME BUYER"}]
+    erp.state["orders"] = [{"ref": "ERP-1", "po": "PO7001", "refNo": "PO7001-ACM-ST100", "qty": "40", "buyer": "ACME BUYER"}]
     erp.state["styles"] = [{"ref": "ERP-1", "style": "ST100", "colours": ["Black", "Blue"]}]
     fid = the_file(eng)["id"]
     for n, stage in ((0, "post"), (1, "style")):
@@ -311,3 +314,11 @@ def test_before_each_save_the_check_gets_exactly_what_the_program_filled(world):
     filled = [p.split("(judge only these)")[1].split("ERP STEP ABOUT TO BE SAVED")[0] for p in seen]
     assert len(filled) == 3 and "#txtQty" in filled[0] and "ST100" in filled[1] and "grid" not in filled[1]
     assert "sizes grid" in filled[2] and "rates grid" in filled[2] and "4.5" in filled[2]
+
+
+def test_a_style_that_did_not_save_is_not_seen_in_the_order_lists_ref_no(world):
+    eng, erp = world
+    erp.state["lost"] = ["style"]
+    f = go(eng)
+    assert f["status"] != "entered" and "style was not found" in f["reason"], f["reason"]
+    assert erp.state["saves"] == ["order", "style"] and "Style" not in eng.stage_state(f["id"])["saved"]

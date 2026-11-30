@@ -198,6 +198,12 @@ def borrow_verify(cfg):
     return done
 
 
+# The order list shows the order number and, inside "Ref No", the style code: its row passed for the style's row, so the program never
+# left the list and called an unsaved style saved. The row counts only on a page without the list's own Add button.
+STYLE_ROW = 'tr:has(td:text-is("{order_ref}")):has-text("{style_code}")'
+OFF_THE_LIST = "body:not(:has(#AddnewOrd-)) "
+
+
 def prepare(cfg):
     """A step file as the program RUNS it, whatever its age. The adapter and the update self-check both go through here: a check of the
     file as it lies on disk refused every update on a PC with an older copy. Changes `cfg` and returns the version to write back."""
@@ -207,6 +213,8 @@ def prepare(cfg):
     borrowed = borrow_verify(cfg)
     if borrowed:
         log.info("step file has no verify steps for %s: using the program's own", ", ".join(borrowed))
+    start = '"' + json.dumps(STYLE_ROW)[1:-1]              # at the start of a selector only: any copy of the file, once
+    cfg.update(json.loads(json.dumps(cfg).replace(start, '"' + OFF_THE_LIST + start[1:])))
     return source
 
 

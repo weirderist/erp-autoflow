@@ -1,3 +1,6 @@
+## 0.8.5
+- The Shipment stage no longer stops on the order list: the list's row (its Ref No holds the style code) was taken for the style's row. A style that did not save is no longer reported as entered.
+
 ## 0.8.4
 - An ERP message box whose OK button cannot be clicked (covered, sliding or left in the page) no longer stops an order.
 
